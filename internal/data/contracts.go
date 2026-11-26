@@ -1,17 +1,15 @@
 package data
 
 const (
+	RouteCache           string = "/cache"
+	RouteSleep           string = "/sleep"
 	RouteEmployees       string = "/employees"
 	RouteEmployeesSearch string = RouteEmployees + "/search"
 	RouteEmployeesEmpNo  string = RouteEmployees + "/{" + PathEmpNo + "}"
 	RouteEmployeesEmpNof string = RouteEmployees + "/%d"
-	RouteCacheCounters   string = "/cachecounters"
-	RouteCache           string = "/cache"
-	RouteTimers          string = "/timers"
-	RouteSleep           string = "/sleep"
 )
 
-const PathEmpNo string = "EmpNo"
+const PathEmpNo string = "emp_no"
 
 const ParameterEmpNos string = "emp_nos"
 

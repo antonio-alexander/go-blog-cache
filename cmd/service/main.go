@@ -2,22 +2,23 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
 
-	"github.com/antonio-alexander/go-blog-cache/internal"
-	"github.com/antonio-alexander/go-blog-cache/internal/cache"
-	"github.com/antonio-alexander/go-blog-cache/internal/data"
-	"github.com/antonio-alexander/go-blog-cache/internal/logic"
-	"github.com/antonio-alexander/go-blog-cache/internal/service"
-	"github.com/antonio-alexander/go-blog-cache/internal/sql"
-	"github.com/antonio-alexander/go-blog-cache/internal/utilities"
+	internal "github.com/antonio-alexander/go-blog-cache/internal"
+	cache "github.com/antonio-alexander/go-blog-cache/internal/cache"
+	data "github.com/antonio-alexander/go-blog-cache/internal/data"
+	logic "github.com/antonio-alexander/go-blog-cache/internal/logic"
+	service "github.com/antonio-alexander/go-blog-cache/internal/service"
+	sql "github.com/antonio-alexander/go-blog-cache/internal/sql"
 
-	"github.com/antonio-alexander/go-stash/memory"
-	"github.com/antonio-alexander/go-stash/redis"
+	pkglogger "github.com/antonio-alexander/go-blog-cache/internal/pkg/logger"
+	pkgmetrics "github.com/antonio-alexander/go-blog-cache/internal/pkg/metrics"
+	pkgtracer "github.com/antonio-alexander/go-blog-cache/internal/pkg/tracer"
 )
 
 var (
@@ -39,119 +40,141 @@ func init() {
 }
 
 func main() {
-	pwd, _ := os.Getwd()
 	args := os.Args[1:]
 	envs := make(map[string]string)
 	for _, env := range os.Environ() {
-		if s := strings.Split(env, "="); len(s) > 1 {
-			envs[s[0]] = strings.Join(s[1:], "=")
+		if key, value, ok := strings.Cut(env, "="); ok && value != "" {
+			envs[key] = value
 		}
 	}
-	osSignal := make(chan os.Signal, 1)
-	signal.Notify(osSignal, syscall.SIGINT, syscall.SIGTERM)
-	if err := Main(pwd, args, envs, osSignal); err != nil {
-		os.Stderr.WriteString(err.Error())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if err := Main(ctx, args, envs); err != nil {
+		_, _ = os.Stderr.WriteString(err.Error())
 		os.Exit(1)
 	}
 }
 
-func createCache(envs map[string]string, parameters ...any) interface {
+func setup(envs map[string]string) (interface {
 	internal.Configurer
 	internal.Opener
-	internal.Clearer
-	cache.Cache
-} {
+	pkglogger.Logger
+}, []any, error) {
+	var parameters []any
+	var logger interface {
+		internal.Configurer
+		internal.Opener
+		pkglogger.Logger
+	}
+
+	switch envs["LOGGER_TYPE"] {
+	case "structured":
+		logger = pkglogger.NewSlog()
+		if err := logger.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+	case "open-telemetry":
+		logger = pkglogger.NewOpenTelemetry()
+		if err := logger.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+	}
+	parameters = append(parameters, logger)
+	switch envs["METRICS_TYPE"] {
+	case "open-telemetry":
+		metrics := pkgmetrics.NewOpenTelemetry(parameters...)
+		if err := metrics.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+		parameters = append(parameters, metrics)
+	}
+	switch envs["TRACER_TYPE"] {
+	case "open-telemetry":
+		tracer := pkgtracer.NewOpenTelemetry(parameters...)
+		if err := tracer.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+		parameters = append(parameters, tracer)
+	}
 	switch envs["CACHE_TYPE"] {
 	default:
-		return nil
 	case "memory":
-		return cache.NewMemory(parameters...)
+		cache := cache.NewMemory(parameters...)
+		if err := cache.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+		parameters = append(parameters, cache)
 	case "redis":
-		return cache.NewRedis(parameters...)
-	case "stash-memory":
-		stash := memory.New()
-		_ = stash.Configure(envs)
-		parameters = append(parameters, stash)
-		return cache.NewStash(parameters...)
-	case "stash-redis":
-		stash := redis.New()
-		_ = stash.Configure(envs)
-		parameters = append(parameters, stash)
-		return cache.NewStash(parameters...)
+		cache := cache.NewRedis(parameters...)
+		if err := cache.Configure(envs); err != nil {
+			return nil, nil, err
+		}
+		parameters = append(parameters, cache)
 	}
+
+	//sql
+	sql := sql.NewMySql(parameters...)
+	if err := sql.Configure(envs); err != nil {
+		return nil, nil, err
+	}
+	parameters = append(parameters, sql)
+
+	//logic
+	logic := logic.NewLogic(parameters...)
+	if err := logic.Configure(envs); err != nil {
+		return nil, nil, err
+	}
+	parameters = append(parameters, logic)
+
+	//service
+	service := service.NewService(parameters...)
+	if err := service.Configure(envs); err != nil {
+		return nil, nil, err
+	}
+	parameters = append(parameters, service)
+	return logger, parameters, nil
 }
 
-func Main(pwd string, args []string, envs map[string]string, osSignal chan os.Signal) error {
+func Main(ctx context.Context, args []string, envs map[string]string) error {
 	var wg sync.WaitGroup
 
-	//create context
-	ctx, cancel := internal.LaunchContext(&wg, osSignal)
-	defer cancel()
-
-	// create utilities
-	logger := utilities.NewLogger()
-	_ = logger.Configure(envs)
-	timers := utilities.NewTimers()
-	counter := utilities.NewCounter()
+	//create components and open
+	logger, parameters, err := setup(envs)
+	if err != nil {
+		return err
+	}
+	if err := logger.Open(ctx); err != nil {
+		return err
+	}
+	for _, parameter := range parameters {
+		p, ok := parameter.(internal.Opener)
+		if ok {
+			if err := p.Open(ctx); err != nil {
+				logger.Error(ctx, "error while opening component",
+					slog.String("error", err.Error()))
+				return err
+			}
+		}
+	}
+	defer func() {
+		for _, parameter := range parameters {
+			p, ok := parameter.(internal.Closer)
+			if ok {
+				if err := p.Close(ctx); err != nil {
+					logger.Error(ctx, "error while closing component",
+						slog.String("error", err.Error()))
+				}
+			}
+		}
+	}()
 
 	//print version info
-	logger.Info(ctx, "server: go-blog-cache v%s (%s) built from: %s",
-		Version, GitCommit, GitBranch)
+	logger.Info(ctx, "service: go-blog-cache",
+		slog.String("version", Version),
+		slog.String("git_commit", GitCommit),
+		slog.String("git_branch", GitBranch))
 
-	//create sql, configure and open
-	sql := sql.NewMySql(logger)
-	if err := sql.Configure(envs); err != nil {
-		return err
-	}
-	if err := sql.Open(ctx); err != nil {
-		return err
-	}
-	defer func() {
-		if err := sql.Close(ctx); err != nil {
-			logger.Error(context.Background(), "error while closing sql: %s", err)
-		}
-	}()
-
-	// create cache
-	cache := createCache(envs, logger)
-	if cache != nil {
-		if err := cache.Configure(envs); err != nil {
-			return err
-		}
-		if err := cache.Open(ctx); err != nil {
-			return err
-		}
-		defer func() {
-			if err := cache.Close(context.Background()); err != nil {
-				logger.Error(context.Background(), "error while closing cache: %s", err)
-			}
-		}()
-	}
-
-	//create logic, configure and open
-	logic := logic.NewLogic(sql, logger, counter, cache)
-	if err := logic.Configure(envs); err != nil {
-		return err
-	}
-	if err := logic.Open(ctx); err != nil {
-		return err
-	}
-	defer func() {
-		if err := logic.Close(context.Background()); err != nil {
-			logger.Error(context.Background(), "error while closing logic: %s", err)
-		}
-	}()
-
-	//create service, configure and open
-	service := service.NewService(logic, cache, logger, counter, timers)
-	if err := service.Configure(envs); err != nil {
-		return err
-	}
-	if err := service.Open(ctx); err != nil {
-		return err
-	}
 	<-ctx.Done()
 	wg.Wait()
-	service.Close(context.Background())
 	return nil
 }

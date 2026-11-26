@@ -2,58 +2,53 @@ package cache
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/antonio-alexander/go-blog-cache/internal"
-	"github.com/antonio-alexander/go-blog-cache/internal/data"
-	"github.com/antonio-alexander/go-blog-cache/internal/utilities"
+	internal "github.com/antonio-alexander/go-blog-cache/internal"
+	data "github.com/antonio-alexander/go-blog-cache/internal/data"
+
+	pkglogger "github.com/antonio-alexander/go-blog-cache/internal/pkg/logger"
+	pkgmetrics "github.com/antonio-alexander/go-blog-cache/internal/pkg/metrics"
+	pkgtracer "github.com/antonio-alexander/go-blog-cache/internal/pkg/tracer"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
-type cacheEmployee struct {
-	*data.Employee
-	cachedAt int64
-}
-
-type cachedSleep struct {
-	*data.Sleep
-	cachedAt int64
-}
-
-type cachedEmployeeSearch struct {
-	empNos   map[int64]struct{}
-	cachedAt int64
-}
-
 type memoryCache struct {
-	sync.RWMutex
 	sync.WaitGroup
-	employees        map[int64]cacheEmployee         //map[emp_no]cached_employee
-	employeeSearches map[string]cachedEmployeeSearch //map[search]cached_employee_search
-	sleeps           map[string]cachedSleep          //map[sleep_id]cached_sleep
-	inProgress       struct {
-		sync.RWMutex
-		employeeRead   map[int64]int64  //map[emp_no]epoch
-		employeeSearch map[string]int64 //map[search]epoch
-		sleepRead      map[string]int64 //map[sleep_id]epoch
-	}
-	notFound struct {
-		sync.RWMutex
-		employeeNotFound       map[int64]int64  //map[emp_no]epoch
-		employeeSearchNotFound map[string]int64 //map[search]epoch
-	}
+	pkglogger.Logger
+	pkgtracer.Tracer
+	pkgmetrics.Metrics
+	*pkgmetrics.Int64CounterHelper
 	config struct {
-		inProgressTTL     time.Duration
-		inProgressEnabled bool
-		notFoundTTL       time.Duration
-		notFoundEnabled   bool
-		pruneInterval     time.Duration
-		cacheTTL          time.Duration
+		evictionInterval      time.Duration
+		timeToLive            time.Duration
+		readSetDisabled       bool
+		readSetTimeToLive     time.Duration
+		notFoundEnabled       bool
+		notFoundTimeToLive    time.Duration
+		idleReadExpireEnabled bool
 	}
 	ctx       context.Context
 	ctxCancel context.CancelFunc
-	utilities.Logger
+	employees struct {
+		sync.RWMutex
+		data     map[int64]*data.Employee //map[emp_no]employee
+		readSet  map[int64]int64          //map[emp_no]expires_at
+		notFound map[int64]int64          //map[emp_no]expires_at
+	}
+	sleeps struct {
+		sync.RWMutex
+		data    map[string]*data.Sleep //map[sleep_id]sleep
+		readSet map[string]int64       //map[sleep_id]expires_at
+	}
+	cacheSource string
+	opened      bool
 }
 
 func NewMemory(parameters ...any) interface {
@@ -62,457 +57,470 @@ func NewMemory(parameters ...any) interface {
 	internal.Clearer
 	Cache
 } {
-	c := &memoryCache{}
+	c := &memoryCache{
+		Logger:             pkglogger.NewNull(),
+		Metrics:            pkgmetrics.NewNull(),
+		Tracer:             pkgtracer.NewNull(),
+		Int64CounterHelper: pkgmetrics.NewInt64CounterHelper(),
+		cacheSource:        "memory",
+	}
 	for _, parameter := range parameters {
 		switch p := parameter.(type) {
-		case utilities.Logger:
+		case pkgmetrics.Metrics:
+			c.Metrics = p
+		case pkgtracer.Tracer:
+			c.Tracer = p
+		case pkglogger.Logger:
 			c.Logger = p
 		}
 	}
+	c.employees.data = make(map[int64]*data.Employee)
+	c.employees.readSet = make(map[int64]int64)
+	c.employees.notFound = make(map[int64]int64)
+	c.sleeps.data = make(map[string]*data.Sleep)
+	c.sleeps.readSet = make(map[string]int64)
 	return c
 }
 
-func (c *memoryCache) launchPruneSetRead() {
+func (c *memoryCache) launchEmployeeEviction() {
+	evictFx := func() {
+		c.employees.Lock()
+		defer c.employees.Unlock()
+		for empNo, employee := range c.employees.data {
+			if employee.CacheExpiresAt != nil &&
+				!hasExpired(*employee.CacheExpiresAt) {
+				continue
+			}
+			delete(c.employees.data, empNo)
+			if !c.config.readSetDisabled {
+				delete(c.employees.readSet, empNo)
+			}
+		}
+		if c.config.notFoundEnabled {
+			for empNo, expiresAt := range c.employees.notFound {
+				if hasExpired(expiresAt) {
+					delete(c.employees.notFound, empNo)
+				}
+			}
+		}
+	}
 	started := make(chan struct{})
-	c.Add(1)
-	go func() {
-		defer c.Done()
-
-		pruneEmployeeReadFx := func() {
-			c.inProgress.Lock()
-			defer c.inProgress.Unlock()
-
-			for key, t := range c.inProgress.employeeRead {
-				if time.Since(time.Unix(0, t)) > c.config.inProgressTTL {
-					delete(c.inProgress.employeeRead, key)
-					c.Trace(c.ctx, "pruned in progress (employee): %d", key)
-				}
-			}
-		}
-		pruneEmployeeSearchFx := func() {
-			c.inProgress.Lock()
-			defer c.inProgress.Unlock()
-
-			for key, t := range c.inProgress.employeeSearch {
-				if time.Since(time.Unix(0, t)) > c.config.inProgressTTL {
-					delete(c.inProgress.employeeSearch, key)
-					c.Trace(c.ctx, "pruned in progress (employee_search): %s", key)
-				}
-			}
-		}
-		pruneSleepReadFx := func() {
-			c.inProgress.Lock()
-			defer c.inProgress.Unlock()
-
-			for key, t := range c.inProgress.sleepRead {
-				if time.Since(time.Unix(0, t)) > c.config.inProgressTTL {
-					delete(c.inProgress.sleepRead, key)
-					c.Trace(c.ctx, "pruned in progress (sleep): %s", key)
-				}
-			}
-		}
-		tPrune := time.NewTicker(c.config.pruneInterval)
-		defer tPrune.Stop()
+	c.Go(func() {
+		tEvict := time.NewTicker(c.config.evictionInterval)
+		defer tEvict.Stop()
 		close(started)
 		for {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-tPrune.C:
-				pruneEmployeeReadFx()
-				pruneEmployeeSearchFx()
-				pruneSleepReadFx()
+			case <-tEvict.C:
+				evictFx()
 			}
 		}
-	}()
+	})
 	<-started
 }
 
-func (c *memoryCache) launchPruneNotFound() {
+func (c *memoryCache) launchSleepEviction() {
+	evictFx := func() {
+		c.sleeps.Lock()
+		defer c.sleeps.Unlock()
+		for sleepId, sleep := range c.sleeps.data {
+			if !sleep.HasExpired() {
+				continue
+			}
+			delete(c.sleeps.data, sleepId)
+			if !c.config.readSetDisabled {
+				delete(c.sleeps.readSet, sleepId)
+			}
+		}
+	}
 	started := make(chan struct{})
-	c.Add(1)
-	go func() {
-		defer c.Done()
-
-		pruneEmployeeNotFoundFx := func() {
-			c.notFound.Lock()
-			defer c.notFound.Unlock()
-
-			for key, t := range c.notFound.employeeNotFound {
-				if time.Since(time.Unix(0, t)) > c.config.notFoundTTL {
-					delete(c.notFound.employeeNotFound, key)
-					c.Trace(c.ctx, "pruned not found (employee): %d", key)
-				}
-			}
-		}
-		pruneEmployeeNotFoundSearchFx := func() {
-			c.notFound.Lock()
-			defer c.notFound.Unlock()
-
-			for key, t := range c.notFound.employeeSearchNotFound {
-				if time.Since(time.Unix(0, t)) > c.config.notFoundTTL {
-					delete(c.notFound.employeeSearchNotFound, key)
-					c.Trace(c.ctx, "pruned not found (employee_search): %s", key)
-				}
-			}
-		}
-		tPrune := time.NewTicker(c.config.pruneInterval)
-		defer tPrune.Stop()
+	c.Go(func() {
+		tEvict := time.NewTicker(c.config.evictionInterval)
+		defer tEvict.Stop()
 		close(started)
 		for {
 			select {
 			case <-c.ctx.Done():
 				return
-			case <-tPrune.C:
-				pruneEmployeeNotFoundFx()
-				pruneEmployeeNotFoundSearchFx()
+			case <-tEvict.C:
+				evictFx()
 			}
 		}
-	}()
+	})
 	<-started
 }
 
-func (c *memoryCache) launchPruneCache() {
-	started := make(chan struct{})
-	c.Add(1)
-	go func() {
-		defer c.Done()
-
-		pruneEmployeeReadFx := func() {
-			c.Lock()
-			defer c.Unlock()
-
-			for key, t := range c.employees {
-				if time.Since(time.Unix(0, t.cachedAt)) > c.config.cacheTTL {
-					delete(c.employees, key)
-					c.Trace(c.ctx, "pruned (employee): %d", key)
+func (c *memoryCache) employeeRead(empNo int64) (*data.Employee, error) {
+	employee, err := func() (*data.Employee, error) {
+		if c.config.idleReadExpireEnabled {
+			c.employees.Lock()
+			defer c.employees.Unlock()
+		} else {
+			c.employees.RLock()
+			defer c.employees.RUnlock()
+		}
+		employee, ok := c.employees.data[empNo]
+		if !ok && !hasExpired(*employee.CacheExpiresAt) {
+			if c.config.notFoundEnabled {
+				expiresAt, notFound := c.employees.notFound[empNo]
+				if notFound && !hasExpired(expiresAt) {
+					return nil, ErrEmployeeNotFoundCached
 				}
 			}
+			return nil, ErrEmployeeNotCached
 		}
-		pruneEmployeeSearchFx := func() {
-			c.Lock()
-			defer c.Unlock()
-
-			for key, t := range c.employeeSearches {
-				if time.Since(time.Unix(0, t.cachedAt)) > c.config.cacheTTL {
-					delete(c.employeeSearches, key)
-					c.Trace(c.ctx, "pruned (employee_search): %s", key)
-					for empNo := range t.empNos {
-						delete(c.employees, empNo)
-						c.Trace(c.ctx, "pruned (employee): %d", key)
-					}
-				}
-			}
+		if c.config.idleReadExpireEnabled {
+			t := time.Now().Add(c.config.timeToLive).UnixNano()
+			employee.CacheExpiresAt = new(t)
 		}
-		pruneSleepReadFx := func() {
-			c.Lock()
-			defer c.Unlock()
-
-			for key, t := range c.sleeps {
-				if time.Since(time.Unix(0, t.cachedAt)) > c.config.cacheTTL {
-					delete(c.sleeps, key)
-					c.Trace(c.ctx, "pruned (sleep): %s", key)
-				}
-			}
-		}
-		tPrune := time.NewTicker(c.config.pruneInterval)
-		defer tPrune.Stop()
-		close(started)
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-tPrune.C:
-				pruneSleepReadFx()
-				pruneEmployeeSearchFx() //searched before employees because of overlap
-				pruneEmployeeReadFx()
-			}
-		}
+		return employee.Clone(), nil
 	}()
-	<-started
+	if err != nil {
+		return nil, err
+	}
+	return employee, nil
+}
+
+func (c *memoryCache) Start(ctx context.Context, spanName string,
+	opts ...trace.SpanStartOption) (context.Context, pkgtracer.Span) {
+	opts = append(opts, trace.WithAttributes(
+		attribute.String("cache_type", "memory"),
+		attribute.String("package_name", "cache")))
+	return c.Tracer.Start(ctx, spanName, opts...)
 }
 
 func (c *memoryCache) Configure(envs map[string]string) error {
-	if s, ok := envs["CACHE_SET_READ_TTL"]; ok {
-		inProgressTTL, _ := strconv.Atoi(s)
-		c.config.inProgressTTL = time.Second * time.Duration(inProgressTTL)
+	c.config.evictionInterval = time.Second
+	c.config.timeToLive = 2 * time.Second
+	c.config.readSetTimeToLive = time.Second
+	if s, ok := envs["CACHE_READ_SET_TIME_TO_LIVE"]; ok {
+		readSetTimeToLive, err := strconv.Atoi(s)
+		if err != nil {
+			return err
+		}
+		c.config.readSetTimeToLive = time.Second * time.Duration(readSetTimeToLive)
 	}
-	if inProgressEnabled, ok := envs["CACHE_ENABLE_IN_PROGRESS"]; ok {
-		c.config.inProgressEnabled, _ = strconv.ParseBool(inProgressEnabled)
+	if readSetDisabled, ok := envs["CACHE_READ_SET_DISABLED"]; ok {
+		b, err := strconv.ParseBool(readSetDisabled)
+		if err != nil {
+			return err
+		}
+		c.config.readSetDisabled = b
+
 	}
-	if s, ok := envs["CACHE_NOT_FOUND_TTL"]; ok {
-		notFoundTTL, _ := strconv.Atoi(s)
-		c.config.notFoundTTL = time.Second * time.Duration(notFoundTTL)
+	if s, ok := envs["CACHE_EVICTION_INTERVAL"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.evictionInterval = time.Duration(i) * time.Second
 	}
-	if notFoundEnabled, ok := envs["CACHE_NOT_FOUND_ENABLED"]; ok {
-		c.config.notFoundEnabled, _ = strconv.ParseBool(notFoundEnabled)
+	if s, ok := envs["CACHE_TIME_TO_LIVE"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.timeToLive = time.Duration(i) * time.Second
 	}
-	c.config.pruneInterval = time.Second
-	if s, ok := envs["CACHE_PRUNE_INTERVAL"]; ok {
-		i, _ := strconv.ParseInt(s, 10, 64)
-		c.config.pruneInterval = time.Duration(i) * time.Second
+	if s, ok := envs["CACHE_NOT_FOUND_TIME_TO_LIVE"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.notFoundTimeToLive = time.Duration(i) * time.Second
 	}
-	c.config.cacheTTL = 5 * time.Second
-	if s, ok := envs["CACHE_TTL"]; ok {
-		i, _ := strconv.ParseInt(s, 10, 64)
-		c.config.cacheTTL = time.Duration(i) * time.Second
+	if s, ok := envs["CACHE_NOT_FOUND_ENABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.notFoundEnabled = b
+	}
+	if s, ok := envs["CACHE_READ_IDLE_EXPIRE_ENABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.idleReadExpireEnabled = b
 	}
 	return nil
 }
 
 func (c *memoryCache) Open(ctx context.Context) error {
-	c.Lock()
-	defer c.Unlock()
-
-	c.employees = make(map[int64]cacheEmployee)
-	c.employeeSearches = make(map[string]cachedEmployeeSearch)
-	c.sleeps = make(map[string]cachedSleep)
-	c.ctx, c.ctxCancel = context.WithCancel(context.Background())
-	c.launchPruneCache()
-	if c.config.inProgressEnabled {
-		c.inProgress.employeeRead = make(map[int64]int64)
-		c.inProgress.employeeSearch = make(map[string]int64)
-		c.inProgress.sleepRead = make(map[string]int64)
-		c.launchPruneSetRead()
-		c.Info(ctx, "cache: in progress enabled")
+	if c.opened {
+		return nil
 	}
-	if c.config.notFoundEnabled {
-		c.notFound.employeeNotFound = make(map[int64]int64)
-		c.notFound.employeeSearchNotFound = make(map[string]int64)
-		c.launchPruneNotFound()
-		c.Info(ctx, "cache: not found enabled")
+	c.ctx, c.ctxCancel = context.WithCancel(ctx)
+	meter := c.Meter(packageName)
+	if err := createCounters(meter, c.Int64CounterHelper); err != nil {
+		return err
 	}
+	c.launchEmployeeEviction()
+	c.launchSleepEviction()
+	c.opened = true
 	return nil
 }
 
 func (c *memoryCache) Close(ctx context.Context) error {
-	c.Lock()
-	defer c.Unlock()
-
+	if !c.opened {
+		return nil
+	}
 	c.ctxCancel()
 	c.Wait()
+	c.opened = false
 	return nil
 }
 
 func (c *memoryCache) Clear(ctx context.Context) error {
-	c.Lock()
-	defer c.Unlock()
-
-	//clear cache
-	c.employees = make(map[int64]cacheEmployee)
-	c.employeeSearches = make(map[string]cachedEmployeeSearch)
-	c.sleeps = make(map[string]cachedSleep)
-	c.inProgress.employeeRead = make(map[int64]int64)
-	c.inProgress.employeeSearch = make(map[string]int64)
-	c.notFound.employeeNotFound = make(map[int64]int64)
-	c.notFound.employeeSearchNotFound = make(map[string]int64)
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	func() {
+		c.employees.Lock()
+		defer c.employees.Unlock()
+		clear(c.employees.data)
+		if !c.config.readSetDisabled {
+			clear(c.employees.readSet)
+		}
+		if c.config.notFoundEnabled {
+			clear(c.employees.notFound)
+		}
+	}()
+	func() {
+		c.sleeps.Lock()
+		defer c.sleeps.Unlock()
+		clear(c.sleeps.data)
+		if !c.config.readSetDisabled {
+			clear(c.sleeps.readSet)
+		}
+	}()
 	return nil
 }
 
 func (c *memoryCache) EmployeeRead(ctx context.Context, empNo int64) (*data.Employee, error) {
-	c.RLock()
-	defer c.RUnlock()
-
-	employee, ok := c.employees[empNo]
-	if ok {
-		return copyEmployee(employee.Employee), nil
+	if !c.opened {
+		return nil, ErrCacheNotOpened
 	}
-	if c.config.notFoundEnabled {
-		c.notFound.RLock()
-		defer c.notFound.RUnlock()
-		if _, ok := c.notFound.employeeNotFound[empNo]; ok {
-			return nil, ErrEmployeeNotFoundCached
+	_, span := c.Start(ctx, "cache.employee_read")
+	defer span.End()
+	employee, err := c.employeeRead(empNo)
+	if err != nil {
+		if errors.Is(err, ErrEmployeeNotCached) {
+			c.Int64CounterHelper.Add(ctx, CounterNameEmployeeMiss, 1)
+			if !c.config.readSetDisabled {
+				c.employees.Lock()
+				defer c.employees.Unlock()
+				t := time.Now().Add(c.config.readSetTimeToLive).UnixNano()
+				expiresAt, ok := c.employees.readSet[empNo]
+				if ok && !hasExpired(expiresAt) {
+					return nil, ErrEmployeeReadAlreadySet
+				}
+				c.employees.readSet[empNo] = t
+				return nil, ErrEmployeeReadSet
+			}
 		}
+		return nil, err
 	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
-		if _, ok := c.inProgress.employeeRead[empNo]; ok {
-			return nil, ErrEmployeeReadAlreadySet
-		}
-		c.inProgress.employeeRead[empNo] = time.Now().UnixNano()
-		return nil, ErrEmployeeReadSet
-	}
-	return nil, ErrEmployeeNotCached
+	c.Int64CounterHelper.Add(ctx, CounterNameEmployeeHit, 1)
+	return employee, nil
 }
 
 func (c *memoryCache) EmployeesRead(ctx context.Context, search data.EmployeeSearch) ([]*data.Employee, error) {
-	c.RLock()
-	defer c.RUnlock()
-
-	searchKey, err := search.ToKey()
-	if err != nil {
+	if !c.opened {
+		return nil, ErrCacheNotOpened
+	}
+	_, span := c.Start(ctx, "cache.employees_read")
+	defer span.End()
+	if err := validateEmployeeSearch(search); err != nil {
 		return nil, err
 	}
-	employeeSearch, ok := c.employeeSearches[searchKey]
-	if ok {
-		employees := make([]*data.Employee, 0, len(employeeSearch.empNos))
-		for empNo := range employeeSearch.empNos {
-			e, ok := c.employees[empNo]
-			if !ok {
-				continue
+	empNos := append([]int64(nil), search.EmpNos...)
+	slices.Sort(empNos)
+	empNos = slices.Compact(empNos)
+	employees := make([]*data.Employee, 0, len(empNos))
+	for _, empNo := range empNos {
+		employee, err := c.employeeRead(empNo)
+		if err != nil {
+			if errors.Is(err, ErrEmployeeNotCached) {
+				c.Int64CounterHelper.Add(ctx, CounterNameEmployeesMiss, 1)
+				if !c.config.readSetDisabled {
+					c.employees.Lock()
+					defer c.employees.Unlock()
+					readSet := false
+					t := time.Now().Add(c.config.readSetTimeToLive).UnixNano()
+					for _, empNo := range empNos {
+						expiresAt, ok := c.employees.readSet[empNo]
+						if ok && !hasExpired(expiresAt) {
+							continue
+						}
+						c.employees.readSet[empNo] = t
+						readSet = true
+					}
+					if readSet {
+						return nil, ErrEmployeeReadSet
+					}
+					return nil, ErrEmployeeReadAlreadySet
+				}
 			}
-			employees = append(employees, copyEmployee(e.Employee))
+			return nil, err
 		}
-		return employees, nil
+		employees = append(employees, employee)
 	}
-	if c.config.notFoundEnabled {
-		c.notFound.RLock()
-		defer c.notFound.RUnlock()
-		if _, ok := c.notFound.employeeSearchNotFound[searchKey]; ok {
-			return nil, ErrEmployeeNotFoundCached
-		}
-	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
-		if _, ok := c.inProgress.employeeSearch[searchKey]; ok {
-			return nil, ErrEmployeesSearchAlreadySet
-		}
-		c.inProgress.employeeSearch[searchKey] = time.Now().UnixNano()
-		return nil, ErrEmployeesSearchSet
-	}
-	return nil, ErrEmployeeSearchNotCached
+	c.Int64CounterHelper.Add(ctx, CounterNameEmployeesHit, 1)
+	return employees, nil
 }
 
-func (c *memoryCache) EmployeesWrite(ctx context.Context, search data.EmployeeSearch, employees ...*data.Employee) error {
-	c.Lock()
-	defer c.Unlock()
-
-	searchKey, err := search.ToKey()
-	if err != nil {
-		return ErrSearchKey(err)
+func (c *memoryCache) EmployeesSet(ctx context.Context, s data.EmployeeSearch, employees ...*data.Employee) error {
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	cachedAt := time.Now().UnixNano()
-	empNos := make(map[int64]struct{})
-	for _, e := range employees {
-		employee := copyEmployee(e)
-		c.employees[employee.EmpNo] = cacheEmployee{
-			Employee: employee,
-			cachedAt: cachedAt,
+	_, span := c.Start(ctx, "cache.employees_set")
+	defer span.End()
+	t := time.Now().Add(c.config.timeToLive).UnixNano()
+	empNosFound := make(map[int64]struct{})
+	func() {
+		c.employees.Lock()
+		defer c.employees.Unlock()
+		for _, employee := range employees {
+			e := employee.Clone()
+			e.Cached = new(true)
+			e.CacheSource = new(c.cacheSource)
+			e.CacheExpiresAt = new(t)
+			c.employees.data[e.EmpNo] = e
+			if !c.config.readSetDisabled {
+				delete(c.employees.readSet, e.EmpNo)
+			}
+			if c.config.notFoundEnabled {
+				delete(c.employees.notFound, e.EmpNo)
+			}
+			empNosFound[employee.EmpNo] = struct{}{}
 		}
-		empNos[employee.EmpNo] = struct{}{}
-		if c.config.inProgressEnabled {
-			delete(c.inProgress.employeeRead, e.EmpNo)
-		}
-	}
-	c.employeeSearches[searchKey] = cachedEmployeeSearch{
-		empNos:   empNos,
-		cachedAt: cachedAt,
-	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
-		delete(c.inProgress.employeeSearch, searchKey)
-		for empNo := range empNos {
-			delete(c.inProgress.employeeRead, empNo)
-		}
-	}
+	}()
 	if c.config.notFoundEnabled {
-		c.notFound.Lock()
-		defer c.notFound.Unlock()
-		delete(c.notFound.employeeSearchNotFound, searchKey)
-		for empNo := range empNos {
-			delete(c.notFound.employeeNotFound, empNo)
+		if err := validateEmployeeSearch(s); err == nil {
+			t := time.Now().Add(c.config.notFoundTimeToLive).UnixNano()
+			func() {
+				c.employees.Lock()
+				defer c.employees.Unlock()
+				for _, empNo := range s.EmpNos {
+					if _, ok := empNosFound[empNo]; ok {
+						continue
+					}
+					c.employees.notFound[empNo] = t
+				}
+			}()
 		}
 	}
+	return nil
+}
+
+func (c *memoryCache) EmployeesSetNotFound(ctx context.Context, empNos ...int64) error {
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	_, span := c.Start(ctx, "cache.employees_set_not_found")
+	defer span.End()
+	if !c.config.notFoundEnabled {
+		return nil
+	}
+	t := time.Now().Add(c.config.notFoundTimeToLive).UnixNano()
+	func() {
+		c.employees.Lock()
+		defer c.employees.Unlock()
+		for _, empNo := range empNos {
+			c.employees.notFound[empNo] = t
+		}
+	}()
 	return nil
 }
 
 func (c *memoryCache) EmployeesDelete(ctx context.Context, empNos ...int64) error {
-	c.Lock()
-	defer c.Unlock()
-
-	for _, empNo := range empNos {
-		delete(c.employees, empNo)
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
+	_, span := c.Start(ctx, "cache.employees_delete")
+	defer span.End()
+	func() {
+		c.employees.Lock()
+		defer c.employees.Unlock()
 		for _, empNo := range empNos {
-			delete(c.inProgress.employeeRead, empNo)
+			delete(c.employees.data, empNo)
+			if !c.config.readSetDisabled {
+				delete(c.employees.readSet, empNo)
+			}
 		}
-	}
-	if c.config.notFoundEnabled {
-		c.notFound.Lock()
-		defer c.notFound.Unlock()
-		for _, empNo := range empNos {
-			delete(c.notFound.employeeNotFound, empNo)
-		}
-	}
-	return nil
-}
-
-func (c *memoryCache) EmployeesNotFoundWrite(ctx context.Context, search data.EmployeeSearch, empNos ...int64) error {
-	c.Lock()
-	defer c.Unlock()
-
-	if !c.config.notFoundEnabled {
-		return nil
-	}
-	searchKey, err := search.ToKey()
-	if err != nil {
-		return ErrSearchKey(err)
-	}
-	tNow := time.Now().UnixNano()
-	c.notFound.Lock()
-	defer c.notFound.Unlock()
-	if _, ok := c.notFound.employeeSearchNotFound[searchKey]; !ok {
-		c.notFound.employeeSearchNotFound[searchKey] = tNow
-	}
-	for _, empNo := range empNos {
-		c.notFound.employeeNotFound[empNo] = tNow
-	}
+	}()
 	return nil
 }
 
 func (c *memoryCache) SleepRead(ctx context.Context, sleepId string) (*data.Sleep, error) {
-	c.RLock()
-	defer c.RUnlock()
-
-	sleep, ok := c.sleeps[sleepId]
-	if ok {
-		return copySleep(sleep.Sleep), nil
+	if !c.opened {
+		return nil, ErrCacheNotOpened
 	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
-		if _, ok := c.inProgress.sleepRead[sleepId]; ok {
-			return nil, ErrSleepReadAlreadySet
+	_, span := c.Start(ctx, "cache.sleep_read")
+	defer span.End()
+	sleep, err := func() (*data.Sleep, error) {
+		c.sleeps.RLock()
+		defer c.sleeps.RUnlock()
+		sleep, ok := c.sleeps.data[sleepId]
+		if !ok {
+			return nil, ErrEmployeeNotCached
 		}
-		c.inProgress.sleepRead[sleepId] = time.Now().UnixNano()
-		return nil, ErrSleepReadSet
+		return sleep.Clone(), nil
+	}()
+	if err != nil {
+		if errors.Is(err, ErrEmployeeNotCached) {
+			c.Int64CounterHelper.Add(ctx, CounterNameSleepMiss, 1)
+			if !c.config.readSetDisabled {
+				c.sleeps.Lock()
+				defer c.sleeps.Unlock()
+				t := time.Now().Add(c.config.readSetTimeToLive).UnixNano()
+				expiresAt, ok := c.sleeps.readSet[sleepId]
+				if ok && !hasExpired(expiresAt) {
+					return nil, ErrSleepReadAlreadySet
+				}
+				c.sleeps.readSet[sleepId] = t
+				return nil, ErrSleepReadSet
+			}
+		}
+		return nil, err
 	}
-	return nil, ErrSleepNotCached
+	c.Int64CounterHelper.Add(ctx, CounterNameSleepHit, 1)
+	return sleep, nil
 }
 
-func (c *memoryCache) SleepWrite(ctx context.Context, s *data.Sleep) error {
-	c.Lock()
-	defer c.Unlock()
-
-	c.sleeps[s.Id] = cachedSleep{
-		Sleep:    copySleep(s),
-		cachedAt: time.Now().UnixNano(),
+func (c *memoryCache) SleepSet(ctx context.Context, sleep *data.Sleep) error {
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	if c.config.inProgressEnabled {
-		delete(c.inProgress.sleepRead, s.Id)
+	_, span := c.Start(ctx, "cache.sleep_set")
+	defer span.End()
+	c.sleeps.Lock()
+	defer c.sleeps.Unlock()
+	c.sleeps.data[sleep.Id] = sleep.Clone()
+	if !c.config.readSetDisabled {
+		delete(c.sleeps.readSet, sleep.Id)
 	}
 	return nil
 }
 
 func (c *memoryCache) SleepsDelete(ctx context.Context, sleepIds ...string) error {
-	c.Lock()
-	defer c.Unlock()
-
-	for _, sleepId := range sleepIds {
-		delete(c.sleeps, sleepId)
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	if c.config.inProgressEnabled {
-		c.inProgress.Lock()
-		defer c.inProgress.Unlock()
+	_, span := c.Start(ctx, "cache.sleeps_delete")
+	defer span.End()
+	func() {
+		c.sleeps.Lock()
+		defer c.sleeps.Unlock()
 		for _, sleepId := range sleepIds {
-			delete(c.inProgress.sleepRead, sleepId)
+			delete(c.sleeps.data, sleepId)
+			if !c.config.readSetDisabled {
+				delete(c.sleeps.readSet, sleepId)
+			}
 		}
-	}
+	}()
 	return nil
 }

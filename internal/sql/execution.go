@@ -10,8 +10,8 @@ import (
 	"github.com/antonio-alexander/go-blog-cache/internal/data"
 )
 
-func employeeCriteria(search data.EmployeeSearch) (string, []interface{}) {
-	var args []interface{}
+func employeeCriteria(search data.EmployeeSearch) (string, []any) {
+	var args []any
 	var criteria []string
 
 	if empNos := search.EmpNos; len(empNos) > 0 {
@@ -29,7 +29,7 @@ func employeeCriteria(search data.EmployeeSearch) (string, []interface{}) {
 	return "WHERE " + strings.Join(criteria, " AND "), args
 }
 
-func employeeScan(scanFx func(...interface{}) error) (*data.Employee, error) {
+func employeeScan(scanFx func(...any) error) (*data.Employee, error) {
 	var hireDate, birthDate time.Time
 
 	employee := new(data.Employee)
@@ -48,11 +48,11 @@ func employeeScan(scanFx func(...interface{}) error) (*data.Employee, error) {
 	return employee, nil
 }
 
-func findEmpNo(ctx context.Context, db *sql.DB) (int64, error) {
+func findEmpNo(ctx context.Context, db *sql.DB, table string) (int64, error) {
 	var empNo int64
 
 	query := fmt.Sprintf("SELECT emp_no FROM %s ORDER BY emp_no DESC LIMIT 1;",
-		tableEmployees)
+		table)
 	row := db.QueryRowContext(ctx, query)
 	if err := row.Scan(&empNo); err != nil {
 		return -1, err

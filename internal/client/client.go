@@ -1,62 +1,39 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
-	"sync"
+	"strings"
 	"time"
 
-	"github.com/antonio-alexander/go-blog-cache/internal"
-	"github.com/antonio-alexander/go-blog-cache/internal/cache"
-	"github.com/antonio-alexander/go-blog-cache/internal/data"
-	"github.com/antonio-alexander/go-blog-cache/internal/utilities"
+	internal "github.com/antonio-alexander/go-blog-cache/internal"
+	data "github.com/antonio-alexander/go-blog-cache/internal/data"
 
-	"github.com/pkg/errors"
+	pkgcontext "github.com/antonio-alexander/go-blog-cache/internal/pkg/context"
+	pkgerrors "github.com/antonio-alexander/go-blog-cache/internal/pkg/errors"
+	pkglogger "github.com/antonio-alexander/go-blog-cache/internal/pkg/logger"
+	pkgmetrics "github.com/antonio-alexander/go-blog-cache/internal/pkg/metrics"
+	pkgtracer "github.com/antonio-alexander/go-blog-cache/internal/pkg/tracer"
 )
 
-type Client interface {
-	EmployeeCreate(ctx context.Context,
-		employeePartial data.EmployeePartial) (*data.Employee, error)
-	EmployeeRead(ctx context.Context, empNo int64) (*data.Employee, error)
-	EmployeesSearch(ctx context.Context,
-		search data.EmployeeSearch) ([]*data.Employee, error)
-	EmployeeUpdate(ctx context.Context, empNo int64,
-		employeePartial data.EmployeePartial) (*data.Employee, error)
-	EmployeeDelete(ctx context.Context, empNo int64) error
-
-	Sleep(ctx context.Context, sleep data.Sleep) (*data.Sleep, error)
-
-	CacheClear(ctx context.Context) error
-	CacheCountersRead(ctx context.Context) (*data.CacheCounters, error)
-	CacheCountersClear(ctx context.Context) error
-
-	TimersRead(ctx context.Context) (*data.Timers, error)
-	TimersClear(ctx context.Context) error
-}
-
 type client struct {
-	sync.RWMutex
+	pkglogger.Logger
+	pkgtracer.Tracer
+	pkgmetrics.Metrics
 	config struct {
-		protocol      string
-		address       string
-		port          string
-		timeout       int64
-		sslCaFile     string
-		sslCrtFile    string
-		sslKeyFile    string
-		cacheDisabled bool
-		maxRetries    int
+		host    string
+		port    string
+		timeout int64
 	}
-	address   string
-	cache     cache.Cache
-	ctx       context.Context
-	ctxCancel context.CancelFunc
-	opened    bool
-	utilities.Logger
+	address string
+	opened  bool
 	*http.Client
 }
 
@@ -65,12 +42,19 @@ func NewClient(parameters ...any) interface {
 	internal.Opener
 	Client
 } {
-	c := &client{Client: &http.Client{}}
+	c := &client{
+		Logger:  pkglogger.NewNull(),
+		Metrics: pkgmetrics.NewNull(),
+		Tracer:  pkgtracer.NewNull(),
+		Client:  &http.Client{},
+	}
 	for _, parameter := range parameters {
 		switch p := parameter.(type) {
-		case cache.Cache:
-			c.cache = p
-		case utilities.Logger:
+		case pkgmetrics.Metrics:
+			c.Metrics = p
+		case pkgtracer.Tracer:
+			c.Tracer = p
+		case pkglogger.Logger:
 			c.Logger = p
 		}
 	}
@@ -78,36 +62,67 @@ func NewClient(parameters ...any) interface {
 }
 
 func (c *client) doRequest(ctx context.Context, method, uri string, item any) ([]byte, error) {
-	bytes, retryAfter, err := doRequest(ctx, c.Client, method, uri, item)
-	if c.config.maxRetries > 0 && retryAfter > 0 {
-		c.Trace(ctx, "initial request failed (%s+%s), attempting to retry (max: %d)",
-			method, uri, c.config.maxRetries)
-		for i := range c.config.maxRetries {
-			select {
-			case <-ctx.Done():
-				return nil, fmt.Errorf("client context canclled while retrying: %w", context.Canceled)
-			case <-time.After(retryAfter):
-				c.Trace(ctx, "retrying (%s+%s), attempt %d of %d",
-					method, uri, i, c.config.maxRetries)
-				bytes, retryAfter, err = doRequest(ctx, c.Client, uri, method, item)
-				if retryAfter <= 0 {
-					return bytes, err
-				}
-			}
+	var contentType string
+	var contentLength int
+	var body io.Reader
+
+	switch d := item.(type) {
+	case []byte:
+		body = bytes.NewBuffer(d)
+		contentLength = len(d)
+		contentType = "application/json"
+	case url.Values:
+		switch method {
+		default:
+			uri = uri + "?" + d.Encode()
+		case http.MethodPut, http.MethodPost, http.MethodPatch:
+			body = strings.NewReader(d.Encode())
+			contentType = "application/x-www-form-urlencoded"
+			contentLength = len(d.Encode())
 		}
 	}
-	return bytes, err
+	request, err := http.NewRequestWithContext(ctx, method, uri, body)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Add("Content-Type", contentType)
+	request.Header.Add("Content-Length", strconv.Itoa(contentLength))
+	request.Header.Add("Correlation-Id", pkgcontext.CorrelationIdFrom(ctx))
+	c.PropagateTrace(ctx, request)
+	response, err := c.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	bytes, err := io.ReadAll(response.Body)
+	defer func() {
+		_ = response.Body.Close()
+	}()
+	if err != nil {
+		return nil, err
+	}
+	switch response.StatusCode {
+	default:
+		err := &pkgerrors.ErrorCommon{}
+		if err := json.Unmarshal(bytes, err); err != nil {
+			return nil, &pkgerrors.ErrorCommon{
+				ErrorMessage: fmt.Sprintf("status code: %d; unknown error occurred: %s",
+					response.StatusCode, string(bytes)),
+				ErrorType: pkgerrors.ErrorTypeUnknown,
+			}
+		}
+		return nil, err
+	case http.StatusOK, http.StatusNoContent:
+		return bytes, nil
+	}
+
 }
 
 func (c *client) Configure(envs map[string]string) error {
-	if address, ok := envs["CLIENT_ADDRESS"]; ok {
-		c.config.address = address
+	if host, ok := envs["CLIENT_HOST"]; ok {
+		c.config.host = host
 	}
 	if port, ok := envs["CLIENT_PORT"]; ok {
 		c.config.port = port
-	}
-	if protocol, ok := envs["CLIENT_PROTOCOL"]; ok {
-		c.config.protocol = protocol
 	}
 	if timeout, ok := envs["CLIENT_TIMEOUT"]; ok {
 		i, err := strconv.ParseInt(timeout, 10, 64)
@@ -116,232 +131,166 @@ func (c *client) Configure(envs map[string]string) error {
 		}
 		c.config.timeout = i
 	}
-	if sslCaFile, ok := envs["SSL_CA_FILE"]; ok {
-		c.config.sslCaFile = sslCaFile
-	}
-	if sslKeyFile, ok := envs["SSL_KEY_FILE"]; ok {
-		c.config.sslKeyFile = sslKeyFile
-	}
-	if sslCrtFile, ok := envs["SSL_CRT_FILE"]; ok {
-		c.config.sslCrtFile = sslCrtFile
-	}
-	if cacheDisabled, ok := envs["CACHE_DISABLED"]; ok {
-		c.config.cacheDisabled, _ = strconv.ParseBool(cacheDisabled)
-	}
-	if maxRetries, ok := envs["CLIENT_MAX_RETRIES"]; ok {
-		c.config.maxRetries, _ = strconv.Atoi(maxRetries)
-	}
 	return nil
 }
 
 func (c *client) Open(ctx context.Context) error {
-	c.Lock()
-	defer c.Unlock()
-
 	if c.opened {
 		return nil
 	}
-	switch c.config.protocol {
-	default:
-		return errors.Errorf("unsupported protocol: %s", c.config.protocol)
-	case "http", "https":
-		c.address = fmt.Sprintf("%s://%s", c.config.protocol,
-			net.JoinHostPort(c.config.address, c.config.port))
-	}
-	if c.config.cacheDisabled {
-		c.Info(ctx, "client: cache disabled")
-	}
-	c.Client.Timeout = time.Duration(c.config.timeout) * time.Second
-	tlsConfig, err := getTlsConfig(c.config.sslCaFile, c.config.sslCrtFile,
-		c.config.sslKeyFile)
-	if err != nil {
-		return err
-	}
-	c.Client.Transport = tlsConfig
-	c.ctx, c.ctxCancel = context.WithCancel(context.Background())
+	c.address = strings.TrimSuffix(fmt.Sprintf("http://%s",
+		net.JoinHostPort(c.config.host, c.config.port)), ":")
+	c.Timeout = time.Duration(c.config.timeout) * time.Second
 	c.opened = true
 	return nil
 }
 
 func (c *client) Close(ctx context.Context) error {
-	c.Lock()
-	defer c.Unlock()
-
 	if !c.opened {
 		return nil
 	}
-	c.ctxCancel()
 	c.opened = false
 	return nil
 }
 
 func (c *client) EmployeeCreate(ctx context.Context, employeePartial data.EmployeePartial) (*data.Employee, error) {
+	if !c.opened {
+		return nil, ErrClientNotOpened
+	}
+	ctx, span := c.Start(ctx, "client.employee_create")
+	defer span.End()
 	bytes, err := json.Marshal(&data.Request{
 		EmployeePartial: employeePartial})
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	uri := c.address + data.RouteEmployees
 	bytes, err = c.doRequest(ctx, http.MethodPut, uri, bytes)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	response := &data.Response{}
 	if err := json.Unmarshal(bytes, response); err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	return response.Employee, nil
 }
 
 func (c *client) EmployeeRead(ctx context.Context, empNo int64) (*data.Employee, error) {
-	if !c.config.cacheDisabled {
-		employee, err := c.cache.EmployeeRead(ctx, empNo)
-		if err == nil {
-			return employee, nil
-		}
-		c.Error(ctx, "error while reading employee (%d) from cache: %s\n", empNo, err)
+	if !c.opened {
+		return nil, ErrClientNotOpened
 	}
+	ctx, span := c.Start(ctx, "client.employee_read")
+	defer span.End()
 	uri := fmt.Sprintf(c.address+data.RouteEmployeesEmpNof, empNo)
 	bytes, err := c.doRequest(ctx, http.MethodGet, uri, nil)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	response := &data.Response{}
 	if err := json.Unmarshal(bytes, response); err != nil {
+		span.RecordError(err)
 		return nil, err
-	}
-	if !c.config.cacheDisabled {
-		if err := c.cache.EmployeesWrite(ctx, data.EmployeeSearch{}, response.Employee); err != nil {
-			c.Error(ctx, "error while writing employee (%d) to cache: %s\n", empNo, err)
-		}
 	}
 	return response.Employee, nil
 }
 
 func (c *client) EmployeesSearch(ctx context.Context, search data.EmployeeSearch) ([]*data.Employee, error) {
-	var response data.Response
-
-	if !c.config.cacheDisabled {
-		employees, err := c.cache.EmployeesRead(ctx, search)
-		if err == nil {
-			return employees, nil
-		}
-		c.Error(ctx, "error while reading employees from cache: %s\n", err)
+	if !c.opened {
+		return nil, ErrClientNotOpened
 	}
+	ctx, span := c.Start(ctx, "client.employee_search")
+	defer span.End()
 	params := search.ToParams()
 	uri := c.address + data.RouteEmployeesSearch
 	bytes, err := c.doRequest(ctx, http.MethodGet, uri, params)
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(bytes, &response); err != nil {
+	response := &data.Response{}
+	if err := json.Unmarshal(bytes, response); err != nil {
 		return nil, err
-	}
-	if !c.config.cacheDisabled {
-		if err := c.cache.EmployeesWrite(ctx, search, response.Employees...); err != nil {
-			c.Error(ctx, "error while writing employees to cache: %s\n", err)
-		}
 	}
 	return response.Employees, nil
 }
 
 func (c *client) EmployeeUpdate(ctx context.Context, empNo int64, employeePartial data.EmployeePartial) (*data.Employee, error) {
+	if !c.opened {
+		return nil, ErrClientNotOpened
+	}
+	ctx, span := c.Start(ctx, "client.employee_update")
+	defer span.End()
 	bytes, err := json.Marshal(&data.Request{EmployeePartial: employeePartial})
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	uri := fmt.Sprintf(c.address+data.RouteEmployeesEmpNof, empNo)
 	bytes, err = c.doRequest(ctx, http.MethodPost, uri, bytes)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	response := &data.Response{}
 	if err := json.Unmarshal(bytes, response); err != nil {
+		span.RecordError(err)
 		return nil, err
-	}
-	if !c.config.cacheDisabled {
-		if err := c.cache.EmployeesDelete(ctx, empNo); err != nil {
-			c.Error(ctx, "error while deleting employee (%d) from cache: %s\n", empNo, err)
-		}
 	}
 	return response.Employee, nil
 }
 
 func (c *client) EmployeeDelete(ctx context.Context, empNo int64) error {
+	if !c.opened {
+		return ErrClientNotOpened
+	}
+	ctx, span := c.Start(ctx, "client.employee_delete")
+	defer span.End()
 	uri := fmt.Sprintf(c.address+data.RouteEmployeesEmpNof, empNo)
 	if _, err := c.doRequest(ctx, http.MethodDelete, uri, nil); err != nil {
+		span.RecordError(err)
 		return err
-	}
-	if !c.config.cacheDisabled {
-		if err := c.cache.EmployeesDelete(ctx, empNo); err != nil {
-			c.Error(ctx, "error while deleting employee (%d) from cache: %s\n", empNo, err)
-		}
 	}
 	return nil
 }
 
 func (c *client) Sleep(ctx context.Context, s data.Sleep) (*data.Sleep, error) {
-	uri := c.address + data.RouteSleep
+	if !c.opened {
+		return nil, ErrClientNotOpened
+	}
+	ctx, span := c.Start(ctx, "client.sleep")
+	defer span.End()
 	bytes, err := json.Marshal(&s)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
+	uri := c.address + data.RouteSleep
 	bytes, err = c.doRequest(ctx, http.MethodPost, uri, bytes)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	sleep := &data.Sleep{}
 	if err := json.Unmarshal(bytes, sleep); err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
 	return sleep, nil
 }
 
 func (c *client) CacheClear(ctx context.Context) error {
+	if !c.opened {
+		return ErrClientNotOpened
+	}
+	ctx, span := c.Start(ctx, "client.cache_clear")
+	defer span.End()
 	uri := c.address + data.RouteCache
 	if _, err := c.doRequest(ctx, http.MethodDelete, uri, nil); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *client) CacheCountersRead(ctx context.Context) (*data.CacheCounters, error) {
-	uri := c.address + data.RouteCacheCounters
-	bytes, err := c.doRequest(ctx, http.MethodGet, uri, nil)
-	if err != nil {
-		return nil, err
-	}
-	response := &data.CacheCounters{}
-	if err := json.Unmarshal(bytes, response); err != nil {
-		return nil, err
-	}
-	return response, nil
-}
-
-func (c *client) CacheCountersClear(ctx context.Context) error {
-	uri := c.address + data.RouteCacheCounters
-	if _, err := c.doRequest(ctx, http.MethodDelete, uri, nil); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *client) TimersRead(ctx context.Context) (*data.Timers, error) {
-	uri := c.address + data.RouteTimers
-	bytes, err := c.doRequest(ctx, http.MethodGet, uri, nil)
-	if err != nil {
-		return nil, err
-	}
-	response := &data.Timers{}
-	if err := json.Unmarshal(bytes, response); err != nil {
-		return nil, err
-	}
-	return response, nil
-}
-
-func (c *client) TimersClear(ctx context.Context) error {
-	uri := c.address + data.RouteTimers
-	if _, err := c.doRequest(ctx, http.MethodDelete, uri, nil); err != nil {
+		span.RecordError(err)
 		return err
 	}
 	return nil

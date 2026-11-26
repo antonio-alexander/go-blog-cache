@@ -39,7 +39,7 @@ serve-swagger: swagger ## - serve (web) the swagger.json
 	@swagger serve -F=swagger ./tmp/swagger.json -p ${swagger_port} --no-open
 
 build: ## build the test image
-	@docker ${docker_args} compose --profile service --profile scenario build
+	@docker ${docker_args} compose --profile service build
 
 dep: ## run all dependencies
 	@docker ${docker_args} compose up --detach --wait
@@ -48,16 +48,16 @@ run: ## run all dependencies
 	@docker ${docker_args} compose --profile service up --detach --wait
 
 scenario: run ## run all dependencies
-	@docker ${docker_args} compose --profile service --profile scenario up --detach --wait
+	@docker ${docker_args} compose --profile service up --detach --wait
 
 test: run
 	@go test ./internal/... -cover -count=1 -v
 
 stop: ## stop all dependencies and services
-	@docker ${docker_args} compose --profile service --profile scenario down
+	@docker ${docker_args} compose --profile service down
 
 clean: ## stop all dependencies and services and clear volumes
-	@docker ${docker_args} compose --profile service --profile scenario down --volumes --remove-orphans
+	@docker ${docker_args} compose --profile service down --volumes --remove-orphans
 
 mysql-employees:
 	@docker exec -it mysql sh /docker-entrypoint-initdb.d/001_load_employees.sh

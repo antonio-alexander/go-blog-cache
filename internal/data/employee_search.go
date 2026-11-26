@@ -1,8 +1,6 @@
 package data
 
 import (
-	"crypto/md5"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -41,15 +39,6 @@ func (e *EmployeeSearch) FromParams(params url.Values) {
 			}
 		}
 	}
-}
-
-func (e *EmployeeSearch) ToKey() (string, error) {
-	bytes, err := json.Marshal(e)
-	if err != nil {
-		return "", err
-	}
-	hash := md5.Sum(bytes)
-	return hex.EncodeToString(hash[:]), nil
 }
 
 func (e *EmployeeSearch) MarshalBinary() ([]byte, error) {
