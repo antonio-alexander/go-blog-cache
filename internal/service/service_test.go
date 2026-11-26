@@ -29,15 +29,12 @@ var (
 		"DATABASE_PASSWORD":      "mysql",
 		"DATABASE_QUERY_TIMEOUT": "10",
 		"DATABASE_PARSE_TIME":    "true",
-
 		//cache
 		"REDIS_ADDRESS": "localhost",
 		"REDIS_PORT":    "6379",
 		"REDIS_TIMEOUT": "10",
-
 		//logic
 		"LOGIC_CACHE_ENABLED": "true",
-
 		//service
 		"SERVICE_ADDRESS":                "localhost",
 		"SERVICE_PORT":                   "8080",
@@ -164,6 +161,9 @@ func (s *serviceTest) TestService(t *testing.T) {
 	var request data.Request
 	var response data.Response
 
+	//generate context
+	ctx := t.Context()
+
 	// create employee
 	birthDate, hireDate := time.Now().Unix(), time.Now().Unix()
 	firstName := internal.GenerateId()[:14]
@@ -179,27 +179,27 @@ func (s *serviceTest) TestService(t *testing.T) {
 	}
 	response.Employee = employeeCreated
 	uriEmployeeCreate := s.address + data.RouteEmployees
-	_, err := internal.DoRequest(s.client, uriEmployeeCreate, http.MethodPut, &request, &response)
+	_, err := internal.DoRequest(ctx, s.client, uriEmployeeCreate, http.MethodPut, &request, &response)
 	assert.Nil(t, err)
 	assert.NotZero(t, employeeCreated.EmpNo)
 	empNo := employeeCreated.EmpNo
 	defer func(empNo int64) {
 		uri := fmt.Sprintf(s.address+data.RouteEmployeesEmpNof, empNo)
-		_, _ = internal.DoRequest(s.client, uri, http.MethodDelete, nil)
+		_, _ = internal.DoRequest(ctx, s.client, uri, http.MethodDelete, nil)
 	}(empNo)
 
 	// read employee
 	employeeRead := &data.Employee{}
 	response.Employee = employeeRead
 	uriEmployeeRead := fmt.Sprintf(s.address+data.RouteEmployeesEmpNof, empNo)
-	_, err = internal.DoRequest(s.client, uriEmployeeRead, http.MethodGet, nil, &response)
+	_, err = internal.DoRequest(ctx, s.client, uriEmployeeRead, http.MethodGet, nil, &response)
 	assert.Nil(t, err)
 	assert.Equal(t, employeeCreated, employeeRead)
 
 	// read employees
 	search := data.EmployeeSearch{EmpNos: []int64{empNo}}
 	uriEmployeesSearch := s.address + data.RouteEmployeesSearch
-	_, err = internal.DoRequest(s.client, uriEmployeesSearch, http.MethodGet,
+	_, err = internal.DoRequest(ctx, s.client, uriEmployeesSearch, http.MethodGet,
 		search.ToParams(), &response)
 	assert.Nil(t, err)
 	assert.Equal(t, employeeCreated, employeeRead)
@@ -214,19 +214,19 @@ func (s *serviceTest) TestService(t *testing.T) {
 	}
 	response.Employee = employeeUpdated
 	uriEmployeeUpdate := fmt.Sprintf(s.address+data.RouteEmployeesEmpNof, empNo)
-	_, err = internal.DoRequest(s.client, uriEmployeeUpdate, http.MethodPost, &request, &response)
+	_, err = internal.DoRequest(ctx, s.client, uriEmployeeUpdate, http.MethodPost, &request, &response)
 	assert.Nil(t, err)
 
 	// delete employee
 	uriEmployeeDelete := fmt.Sprintf(s.address+data.RouteEmployeesEmpNof, empNo)
-	_, err = internal.DoRequest(s.client, uriEmployeeDelete, http.MethodDelete, nil)
+	_, err = internal.DoRequest(ctx, s.client, uriEmployeeDelete, http.MethodDelete, nil)
 	assert.Nil(t, err)
 }
 
 func testService(t *testing.T, cacheType string) {
 	c := newServiceTest(cacheType)
 
-	ctx := context.TODO()
+	ctx := t.Context()
 	err := c.Configure(envs)
 	if !assert.Nil(t, err) {
 		assert.FailNow(t, "unable to configure testService")

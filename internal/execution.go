@@ -3,131 +3,74 @@ package internal
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"sync"
+	"strconv"
+	"strings"
+
+	pkgcontext "github.com/antonio-alexander/go-blog-cache/internal/pkg/context"
+	pkgerrors "github.com/antonio-alexander/go-blog-cache/internal/pkg/errors"
 
 	"github.com/google/uuid"
-	"github.com/pkg/errors"
 )
 
 func GenerateId() string {
 	return uuid.Must(uuid.NewRandom()).String()
 }
 
-func DoRequest(client *http.Client, uri, method string, input interface{}, v ...interface{}) ([]byte, error) {
-	var byts []byte
-	var err error
+func DoRequest(ctx context.Context, client *http.Client, uri, method string, item any, v ...any) ([]byte, error) {
+	var contentType string
+	var contentLength int
+	var body io.Reader
 
-	switch v := input.(type) {
-	default:
-		if byts, err = json.Marshal(input); err != nil {
-			return nil, err
-		}
+	switch d := item.(type) {
+	case []byte:
+		body = bytes.NewBuffer(d)
+		contentLength = len(d)
+		contentType = "application/json"
 	case url.Values:
-		uri += "?" + v.Encode()
+		switch method {
+		default:
+			uri = uri + "?" + d.Encode()
+		case http.MethodPut, http.MethodPost, http.MethodPatch:
+			body = strings.NewReader(d.Encode())
+			contentType = "application/x-www-form-urlencoded"
+			contentLength = len(d.Encode())
+		}
 	}
-	body := bytes.NewBuffer(byts)
-	request, err := http.NewRequest(method, uri, body)
+	request, err := http.NewRequestWithContext(ctx, method, uri, body)
 	if err != nil {
 		return nil, err
 	}
+	request.Header.Add("Content-Type", contentType)
+	request.Header.Add("Content-Length", strconv.Itoa(contentLength))
+	request.Header.Add("Correlation-Id", pkgcontext.CorrelationIdFrom(ctx))
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
+	bytes, err := io.ReadAll(response.Body)
+	defer func() {
+		_ = response.Body.Close()
+	}()
+	if err != nil {
+		return nil, err
+	}
 	switch response.StatusCode {
 	default:
-		byts, _ = io.ReadAll(response.Body)
-		if len(byts) > 0 {
-			return nil, errors.Errorf("%s: %s", response.Status, string(byts))
-		}
-		return nil, errors.Errorf("%s", response.Status)
-	case http.StatusNoContent:
-		return []byte{}, nil
-	case http.StatusOK:
-		bytes, err := io.ReadAll(response.Body)
-		if err != nil {
-			return nil, err
-		}
-		if len(v) > 0 {
-			return bytes, json.Unmarshal(bytes, v[0])
-		}
-		return bytes, nil
-	}
-}
-
-func GetCertificate(certFile, keyFile string) (tls.Certificate, error) {
-	bytesCert, err := os.ReadFile(certFile)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	bytesKey, err := os.ReadFile(keyFile)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	return tls.X509KeyPair(bytesCert, bytesKey)
-}
-
-func GetCaCert(caCertFile string) (*x509.CertPool, error) {
-	caCertPool := x509.NewCertPool()
-	if caCertFile == "" {
-		return caCertPool, nil
-	}
-	bytes, err := os.ReadFile(caCertFile)
-	if err != nil {
-		return nil, err
-	}
-	caCertPool.AppendCertsFromPEM(bytes)
-	return caCertPool, nil
-}
-
-func GetTlsConfig(certFile, keyFile, caCertFile string) (*tls.Config, error) {
-	caCertPool, err := GetCaCert(caCertFile)
-	if err != nil {
-		return nil, err
-	}
-	certificate, err := GetCertificate(certFile, keyFile)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Config{
-		// TLS versions below 1.2 are considered insecure
-		// see https://www.rfc-editor.org/rfc/rfc7525.txt for details
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      caCertPool,
-		Certificates: []tls.Certificate{certificate},
-	}, nil
-}
-
-func LaunchContext(wg *sync.WaitGroup, osSignal chan os.Signal) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
-	started := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
-		close(started)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-osSignal:
-				select {
-				default:
-					cancel()
-				case <-ctx.Done():
-				}
-				return
+		err := &pkgerrors.ErrorCommon{}
+		if err := json.Unmarshal(bytes, err); err != nil {
+			return nil, &pkgerrors.ErrorCommon{
+				ErrorMessage: fmt.Sprintf("status code: %d; unknown error occurred: %s",
+					response.StatusCode, string(bytes)),
+				ErrorType: pkgerrors.ErrorTypeUnknown,
 			}
 		}
-	}()
-	<-started
-	return ctx, cancel
+		return nil, err
+	case http.StatusOK, http.StatusNoContent:
+		return bytes, nil
+	}
 }

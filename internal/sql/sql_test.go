@@ -1,7 +1,6 @@
 package sql_test
 
 import (
-	"context"
 	"os"
 	"strings"
 	"testing"
@@ -28,8 +27,8 @@ var (
 
 func init() {
 	for _, env := range os.Environ() {
-		if s := strings.Split(env, "="); len(s) > 1 {
-			envs[s[0]] = strings.Join(s[1:], "=")
+		if key, value, ok := strings.Cut(env, "="); ok && value != "" {
+			envs[key] = value
 		}
 	}
 }
@@ -52,7 +51,7 @@ func newSqlTest() *sqlTest {
 
 func (s *sqlTest) TestSql(t *testing.T) {
 	// generate context
-	ctx := context.TODO()
+	ctx := t.Context()
 
 	// create employee
 	birthDate, hireDate := time.Now().Unix(), time.Now().Unix()
@@ -68,8 +67,8 @@ func (s *sqlTest) TestSql(t *testing.T) {
 	})
 	assert.Nil(t, err)
 	assert.NotNil(t, employeeCreated)
-	// assert.Equal(t, birthDate, employeeCreated.BirthDate)
-	// assert.Equal(t, hireDate, employeeCreated.HireDate)
+	assert.Equal(t, birthDate, employeeCreated.BirthDate)
+	assert.Equal(t, hireDate, employeeCreated.HireDate)
 	assert.Equal(t, firstName, employeeCreated.FirstName)
 	assert.Equal(t, lastName, employeeCreated.LastName)
 	assert.Equal(t, gender, employeeCreated.Gender)
@@ -132,7 +131,7 @@ func (s *sqlTest) TestSql(t *testing.T) {
 func testSql(t *testing.T) {
 	c := newSqlTest()
 
-	ctx := context.TODO()
+	ctx := t.Context()
 	err := c.sql.Configure(envs)
 	if !assert.Nil(t, err) {
 		assert.FailNow(t, "unable to configure sqlTest")

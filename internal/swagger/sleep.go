@@ -28,5 +28,8 @@ type SleepPostParams struct {
 	CorrelationId string `json:"Correlation-Id"`
 
 	// in:body
-	Sleep data.Sleep `json:"sleep"`
+	Sleep struct {
+		Id       string `json:"sleep_id"`
+		Duration int64  `json:"sleep_duration,string"`
+	} `json:"sleep"`
 }

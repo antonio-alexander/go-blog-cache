@@ -2,56 +2,60 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/antonio-alexander/go-blog-cache/internal"
-	"github.com/antonio-alexander/go-blog-cache/internal/data"
-	"github.com/antonio-alexander/go-blog-cache/internal/utilities"
+	internal "github.com/antonio-alexander/go-blog-cache/internal"
+	data "github.com/antonio-alexander/go-blog-cache/internal/data"
 
+	pkglogger "github.com/antonio-alexander/go-blog-cache/internal/pkg/logger"
+	pkgmetrics "github.com/antonio-alexander/go-blog-cache/internal/pkg/metrics"
+	pkgtracer "github.com/antonio-alexander/go-blog-cache/internal/pkg/tracer"
+
+	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
-)
-
-const (
-	hashKeyEmployees                string = "employees"
-	hashKeyEmployeesSearch          string = "employees_search"
-	hashKeySleep                    string = "sleep"
-	hashKeyInProgressEmployees      string = "in_progress_employees"
-	hashKeyInProgressSleeps         string = "in_progress_sleeps"
-	hashKeyInProgressEmployeesMutex string = "in_progress_employees_mutex"
-	hashKeyInProgressSleepsMutex    string = "in_progress_sleeps_mutex"
-	hashKeyNotFound                 string = "not_found_employees"
-	hashKeyNotFoundMutex            string = "not_found_mutex"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type redisCache struct {
 	sync.WaitGroup
-	redisClient *redis.Client
-	config      struct {
-		address                 string
-		port                    string
-		password                string
-		database                int
-		timeout                 time.Duration
-		mutexDisabled           bool
-		mutexExpiration         time.Duration
-		mutexRetryInterval      time.Duration
-		inProgressPruneInterval time.Duration
-		inProgressTTL           time.Duration
-		inProgressEnabled       bool
-		notFoundPruneInterval   time.Duration
-		notFoundTTL             time.Duration
-		notFoundEnabled         bool
-		cacheTTL                time.Duration
+	pkglogger.Logger
+	pkgtracer.Tracer
+	pkgmetrics.Metrics
+	*pkgmetrics.Int64CounterHelper
+	config struct {
+		address                  string
+		port                     string
+		password                 string
+		database                 int
+		timeout                  time.Duration
+		hashKeyEmployees         string
+		hashKeyEmployeesReadSet  string
+		hashKeyEmployeesNotFound string
+		hashKeySleeps            string
+		hashKeySleepsReadSet     string
+		timeToLive               time.Duration
+		readSetDisabled          bool
+		readSetTimeToLive        time.Duration
+		notFoundEnabled          bool
+		notFoundTimeToLive       time.Duration
+		idleReadExpireEnabled    bool
+		bloomFilterEnabled       bool
+		bloomFilterCapacity      int64
+		bloomFilterErrorRate     float64
+		bloomFilterKey           string
 	}
-	ctx       context.Context
-	ctxCancel context.CancelFunc
-	utilities.Logger
+	*redis.Client
+	cacheSource string
+	opened      bool
 }
 
 func NewRedis(parameters ...any) interface {
@@ -60,196 +64,106 @@ func NewRedis(parameters ...any) interface {
 	internal.Clearer
 	Cache
 } {
-	c := &redisCache{}
+	c := &redisCache{
+		Logger:             pkglogger.NewNull(),
+		Metrics:            pkgmetrics.NewNull(),
+		Tracer:             pkgtracer.NewNull(),
+		Int64CounterHelper: pkgmetrics.NewInt64CounterHelper(),
+		cacheSource:        "redis",
+	}
 	for _, parameter := range parameters {
 		switch p := parameter.(type) {
-		case utilities.Logger:
+		case pkgmetrics.Metrics:
+			c.Metrics = p
+		case pkgtracer.Tracer:
+			c.Tracer = p
+		case pkglogger.Logger:
 			c.Logger = p
 		}
 	}
 	return c
 }
 
-func (c *redisCache) launchPruneSetRead() {
-	started := make(chan struct{})
-	c.Add(1)
-	go func() {
-		defer c.Done()
-
-		pruneEmployeesSetFx := func() {
-			c.Lock(hashKeyInProgressEmployeesMutex)
-			defer c.Unlock(hashKeyInProgressEmployeesMutex)
-
-			var fieldsToDelete []string
-
-			hscanIter := c.redisClient.HScan(c.ctx, hashKeyInProgressEmployees, 0, "*", 0).Iterator()
-			for hscanIter.Next(c.ctx) {
-				field := hscanIter.Val()
-				t, _ := strconv.ParseInt(hscanIter.Val(), 10, 64)
-				if time.Since(time.Unix(0, t)) > c.config.inProgressTTL {
-					fieldsToDelete = append(fieldsToDelete, field)
-				}
-			}
-			if err := hscanIter.Err(); err != nil {
-				return
-			}
-			if len(fieldsToDelete) > 0 {
-				_, _ = c.redisClient.HDel(c.ctx, hashKeyInProgressEmployees, fieldsToDelete...).Result()
-			}
-		}
-		pruneSleepsSetFx := func() {
-			c.Lock(hashKeyInProgressSleepsMutex)
-			defer c.Unlock(hashKeyInProgressSleepsMutex)
-
-			var fieldsToDelete []string
-
-			hscanIter := c.redisClient.HScan(c.ctx, hashKeyInProgressSleeps, 0, "*", 0).Iterator()
-			for hscanIter.Next(c.ctx) {
-				field := hscanIter.Val()
-				t, _ := strconv.ParseInt(hscanIter.Val(), 10, 64)
-				if time.Since(time.Unix(0, t)) > c.config.inProgressTTL {
-					fieldsToDelete = append(fieldsToDelete, field)
-				}
-			}
-			if err := hscanIter.Err(); err != nil {
-				return
-			}
-			if len(fieldsToDelete) > 0 {
-				_, _ = c.redisClient.HDel(c.ctx, hashKeyInProgressSleeps, fieldsToDelete...).Result()
-			}
-		}
-		tPrune := time.NewTicker(c.config.inProgressPruneInterval)
-		defer tPrune.Stop()
-		close(started)
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-tPrune.C:
-				pruneEmployeesSetFx()
-				pruneSleepsSetFx()
-			}
-		}
-	}()
-	<-started
-}
-
-func (c *redisCache) launchPruneNotFound() {
-	started := make(chan struct{})
-	c.Add(1)
-	go func() {
-		defer c.Done()
-
-		pruneFx := func() {
-			c.Lock(hashKeyNotFoundMutex)
-			defer c.Unlock(hashKeyNotFoundMutex)
-
-			var fieldsToDelete []string
-
-			hscanIter := c.redisClient.HScan(c.ctx, hashKeyNotFound, 0, "*", 0).Iterator()
-			for hscanIter.Next(c.ctx) {
-				field := hscanIter.Val()
-				t, _ := strconv.ParseInt(hscanIter.Val(), 10, 64)
-				if time.Since(time.Unix(0, t)) > c.config.notFoundTTL {
-					fieldsToDelete = append(fieldsToDelete, field)
-				}
-			}
-			if err := hscanIter.Err(); err != nil {
-				return
-			}
-			if len(fieldsToDelete) > 0 {
-				_, _ = c.redisClient.HDel(c.ctx, hashKeyNotFound, fieldsToDelete...).Result()
-			}
-		}
-		tPrune := time.NewTicker(c.config.notFoundPruneInterval)
-		defer tPrune.Stop()
-		close(started)
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-tPrune.C:
-				pruneFx()
-			}
-		}
-	}()
-	<-started
-}
-
-func (r *redisCache) Lock(hashKey string) {
-	if r.config.mutexDisabled {
-		return
+func (c *redisCache) setEmployeeReadSet(ctx context.Context, fields ...string) error {
+	cmds := make([]*redis.BoolCmd, 0, len(fields))
+	pipe := c.TxPipeline()
+	for _, field := range fields {
+		cmd := pipe.HSetNX(ctx, c.config.hashKeyEmployeesReadSet, field, "")
+		_ = pipe.HExpire(ctx, c.config.hashKeyEmployeesReadSet, c.config.readSetTimeToLive, field)
+		cmds = append(cmds, cmd)
 	}
-	lockFx := func() bool {
-		result, err := r.redisClient.SetNX(r.ctx, hashKey,
-			true, r.config.mutexExpiration).Result()
+	if err := pipeExec(ctx, pipe); err != nil {
+		return err
+	}
+	readSet := false
+	for _, cmd := range cmds {
+		b, err := cmd.Result()
 		if err != nil {
-			return false
+			return err
 		}
-		return result
-	}
-	if lockFx() {
-		return
-	}
-	tRetry := time.NewTicker(r.config.mutexRetryInterval)
-	defer tRetry.Stop()
-	for {
-		select {
-		case <-tRetry.C:
-			if lockFx() {
-				return
-			}
-		case <-r.ctx.Done():
-			return
+		if !b {
+			continue
 		}
+		readSet = true
+		break
 	}
+	if readSet {
+		return ErrEmployeeReadSet
+	}
+	return ErrEmployeeReadAlreadySet
 }
 
-func (r *redisCache) Unlock(hashKey string) {
-	const script = `
-			local key = KEYS[1]
-			local expected_value = ARGV[1]
+func (c *redisCache) setSleepReadSet(ctx context.Context, fields ...string) error {
+	cmds := make([]*redis.BoolCmd, 0, len(fields))
+	pipe := c.TxPipeline()
+	for _, field := range fields {
+		cmd := pipe.HSetNX(ctx, c.config.hashKeySleepsReadSet, field, "")
+		_ = pipe.HExpire(ctx, c.config.hashKeySleepsReadSet, c.config.readSetTimeToLive, field)
+		cmds = append(cmds, cmd)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		return err
+	}
+	readSet := false
+	for _, cmd := range cmds {
+		b, err := cmd.Result()
+		if err != nil {
+			return err
+		}
+		if !b {
+			continue
+		}
+		readSet = true
+		break
+	}
+	if readSet {
+		return ErrSleepReadSet
+	}
+	return ErrSleepReadAlreadySet
+}
 
-			local current_value = redis.call('GET', key)
-
-			if current_value == expected_value then
-			    return redis.call('DEL', key)
-			else
-		    	return 0 -- Key not deleted (value did not match)
-			end
-		`
-
-	if r.config.mutexDisabled {
-		return
-	}
-	item, err := r.redisClient.Eval(r.ctx, script,
-		[]string{hashKey}, true).Result()
-	if err != nil {
-		return
-	}
-	i, ok := item.(int64)
-	if !ok {
-		return
-	}
-	if i != 1 {
-		panic("attempted to unlock an unlocked mutex")
-	}
+func (r *redisCache) Start(ctx context.Context, spanName string,
+	opts ...trace.SpanStartOption) (context.Context, pkgtracer.Span) {
+	opts = append(opts, trace.WithAttributes(
+		attribute.String("cache_type", "redis"),
+		attribute.String("package_name", "cache")))
+	return r.Tracer.Start(ctx, spanName, opts...)
 }
 
 func (c *redisCache) Configure(envs map[string]string) error {
-	c.config.mutexExpiration = 10 * time.Second
-	c.config.mutexRetryInterval = time.Second
-	if s, ok := envs["CACHE_PRUNE_INTERVAL"]; ok {
-		inProgressPruneInterval, _ := strconv.Atoi(s)
-		c.config.inProgressPruneInterval = time.Second * time.Duration(inProgressPruneInterval)
-	}
-	if s, ok := envs["CACHE_SET_READ_TTL"]; ok {
-		inProgressTTL, _ := strconv.Atoi(s)
-		c.config.inProgressTTL = time.Second * time.Duration(inProgressTTL)
-	}
-	if inProgressEnabled, ok := envs["CACHE_ENABLE_IN_PROGRESS"]; ok {
-		c.config.inProgressEnabled, _ = strconv.ParseBool(inProgressEnabled)
-	}
+	//set defaults
+	c.config.timeout = time.Second
+	c.config.hashKeyEmployees = "employees"
+	c.config.hashKeyEmployeesReadSet = "employees_read_set"
+	c.config.hashKeyEmployeesNotFound = "employees_not_found"
+	c.config.hashKeySleeps = "sleeps"
+	c.config.hashKeySleepsReadSet = "sleeps_read_set"
+	c.config.timeToLive = 2 * time.Second
+	c.config.readSetTimeToLive = time.Second
+	c.config.bloomFilterKey = "employees"
+	c.config.bloomFilterCapacity = 100
+	c.config.bloomFilterErrorRate = .01 // 1%
+
 	if redisAddress, ok := envs["REDIS_ADDRESS"]; ok {
 		c.config.address = redisAddress
 	}
@@ -260,359 +174,489 @@ func (c *redisCache) Configure(envs map[string]string) error {
 		c.config.password = redisPassword
 	}
 	if redisDatabase, ok := envs["REDIS_DATABASE"]; ok {
-		i, _ := strconv.ParseInt(redisDatabase, 10, 64)
-		c.config.database = int(i)
+		i, err := strconv.ParseInt(redisDatabase, 10, 64)
+		if err == nil {
+			c.config.database = int(i)
+		}
 	}
 	if redisTimeout, ok := envs["REDIS_TIMEOUT"]; ok {
 		i, _ := strconv.ParseInt(redisTimeout, 10, 64)
 		c.config.timeout = time.Duration(i) * time.Second
 	}
-	if s, ok := envs["CACHE_REDIS_MUTEX_EXPIRATION"]; ok {
-		mutexExpiration, _ := strconv.Atoi(s)
-		c.config.mutexExpiration = time.Second * time.Duration(mutexExpiration)
+	if s, ok := envs["CACHE_READ_SET_TIME_TO_LIVE"]; ok {
+		i, err := strconv.Atoi(s)
+		if err != nil {
+			return err
+		}
+		c.config.readSetTimeToLive = time.Second * time.Duration(i)
 	}
-	if s, ok := envs["REDIS_MUTEX_RETRY_INTERVAL"]; ok {
-		mutexRetryInterval, _ := strconv.Atoi(s)
-		c.config.mutexRetryInterval = time.Second * time.Duration(mutexRetryInterval)
+	if s, ok := envs["CACHE_READ_SET_DISABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.readSetDisabled = b
 	}
-	if s, ok := envs["CACHE_PRUNE_INTERVAL"]; ok {
-		inProgressPruneInterval, _ := strconv.Atoi(s)
-		c.config.inProgressPruneInterval = time.Second * time.Duration(inProgressPruneInterval)
+	if s, ok := envs["CACHE_TIME_TO_LIVE"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.timeToLive = time.Duration(i) * time.Second
 	}
-	if s, ok := envs["CACHE_SET_READ_TTL"]; ok {
-		inProgressTTL, _ := strconv.Atoi(s)
-		c.config.inProgressTTL = time.Second * time.Duration(inProgressTTL)
+	if s, ok := envs["CACHE_NOT_FOUND_TIME_TO_LIVE"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.notFoundTimeToLive = time.Duration(i) * time.Second
 	}
-	if inProgressEnabled, ok := envs["CACHE_ENABLE_IN_PROGRESS"]; ok {
-		c.config.inProgressEnabled, _ = strconv.ParseBool(inProgressEnabled)
+	if s, ok := envs["CACHE_NOT_FOUND_ENABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.notFoundEnabled = b
 	}
-	if s, ok := envs["CACHE_NOT_FOUND_PRUNE_INTERVAL"]; ok {
-		notFoundPruneInterval, _ := strconv.Atoi(s)
-		c.config.notFoundPruneInterval = time.Second * time.Duration(notFoundPruneInterval)
+	if s, ok := envs["CACHE_READ_IDLE_EXPIRE_ENABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.idleReadExpireEnabled = b
 	}
-	if c.config.notFoundPruneInterval <= 0 {
-		c.config.notFoundPruneInterval = 10 * time.Second
+	if s, ok := envs["CACHE_BLOOM_FILTER_ENABLED"]; ok {
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		c.config.bloomFilterEnabled = b
 	}
-	if s, ok := envs["CACHE_NOT_FOUND_TTL"]; ok {
-		notFoundTTL, _ := strconv.Atoi(s)
-		c.config.notFoundTTL = time.Second * time.Duration(notFoundTTL)
+	if s, ok := envs["CACHE_BLOOM_FILTER_CAPACITY"]; ok {
+		i, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		c.config.bloomFilterCapacity = i
 	}
-	if notFoundEnabled, ok := envs["CACHE_NOT_FOUND_ENABLED"]; ok {
-		c.config.notFoundEnabled, _ = strconv.ParseBool(notFoundEnabled)
+	if s, ok := envs["CACHE_BLOOM_FILTER_ERROR_RATE"]; ok {
+		e, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return err
+		}
+		c.config.bloomFilterErrorRate = e
 	}
-	if mutexDisabled, ok := envs["CACHE_REDIS_MUTEX_DISABLED"]; ok {
-		c.config.mutexDisabled, _ = strconv.ParseBool(mutexDisabled)
-	}
-	c.config.cacheTTL = 5 * time.Second
-	if s, ok := envs["CACHE_TTL"]; ok {
-		i, _ := strconv.ParseInt(s, 10, 64)
-		c.config.cacheTTL = time.Duration(i) * time.Second
-	}
-	return nil
-}
-
-func (c *redisCache) setExpiration() error {
-	if _, err := c.redisClient.Expire(c.ctx, hashKeyEmployees,
-		c.config.cacheTTL).Result(); err != nil {
-		return err
-	}
-	if _, err := c.redisClient.Expire(c.ctx, hashKeyEmployeesSearch,
-		c.config.cacheTTL).Result(); err != nil {
-		return err
-	}
-	if _, err := c.redisClient.Expire(c.ctx, hashKeySleep,
-		c.config.cacheTTL).Result(); err != nil {
-		return err
+	if s, ok := envs["CACHE_BLOOM_FILTER_KEY"]; ok {
+		c.config.bloomFilterKey = s
 	}
 	return nil
 }
 
 func (c *redisCache) Open(ctx context.Context) error {
+	if c.opened {
+		return nil
+	}
 	redisClient := redis.NewClient(&redis.Options{
-		Addr:     net.JoinHostPort(c.config.address, c.config.port),
+		Addr: strings.TrimSuffix(
+			net.JoinHostPort(c.config.address, c.config.port), ":"),
 		Password: c.config.password,
 		DB:       c.config.database,
 	})
-	if err := redisClient.Ping(context.Background()).Err(); err != nil {
+	if tracerProvider := c.TracerProvider(); tracerProvider != nil {
+		if err := redisotel.InstrumentTracing(redisClient,
+			redisotel.WithTracerProvider(tracerProvider)); err != nil {
+			return err
+		}
+	}
+	if meterProvider := c.MeterProvider(); meterProvider != nil {
+		if err := redisotel.InstrumentMetrics(redisClient,
+			redisotel.WithMeterProvider(meterProvider)); err != nil {
+			return err
+		}
+	}
+	meter := c.Meter(packageName)
+	if err := createCounters(meter, c.Int64CounterHelper); err != nil {
 		return err
 	}
-	c.redisClient = redisClient
-	c.ctx, c.ctxCancel = context.WithCancel(context.Background())
-	if err := c.setExpiration(); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
+	defer cancel()
+	if err := redisClient.Ping(ctx).Err(); err != nil {
 		return err
 	}
-	if c.config.inProgressEnabled {
-		c.launchPruneSetRead()
-		c.Info(ctx, "cache: in progress enabled")
+	_, err := redisClient.BFReserve(ctx, c.config.bloomFilterKey, c.config.bloomFilterErrorRate,
+		c.config.bloomFilterCapacity).Result()
+	if err != nil && err.Error() != "ERR item exists" {
+		return err
 	}
-	if c.config.notFoundEnabled {
-		c.launchPruneNotFound()
-		c.Info(ctx, "cache: not found enabled")
-	}
-	if c.config.mutexDisabled {
-		c.Info(ctx, "cache: redis mutex disabled")
-	}
+	c.Client = redisClient
+	c.opened = true
 	return nil
 }
 
 func (c *redisCache) Close(ctx context.Context) error {
-	if c.config.inProgressEnabled {
-		c.ctxCancel()
-		c.Wait()
+	if !c.opened {
+		return nil
 	}
-	if err := c.redisClient.Close(); err != nil {
-		c.Error(ctx, "error while shutting down redis client: %s", err)
+	c.opened = false
+	if err := c.Client.Close(); err != nil {
+		c.Error(ctx, "error while shutting down redis client",
+			slog.String("error", err.Error()))
 	}
 	return nil
 }
 
 func (c *redisCache) Clear(ctx context.Context) error {
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.clear")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	if _, err := c.redisClient.Del(ctx, hashKeyEmployees).Result(); err != nil {
-		return err
+	hashKeys := []string{
+		c.config.hashKeyEmployees,
+		c.config.hashKeySleeps,
 	}
-	if _, err := c.redisClient.Del(ctx, hashKeyEmployeesSearch).Result(); err != nil {
-		return err
+	if !c.config.readSetDisabled {
+		hashKeys = append(hashKeys,
+			c.config.hashKeyEmployeesReadSet,
+			c.config.hashKeySleepsReadSet)
 	}
-	if _, err := c.redisClient.Del(ctx, hashKeyInProgressEmployees).Result(); err != nil {
-		return err
+	pipe := c.TxPipeline()
+	for _, hashKey := range hashKeys {
+		_ = pipe.Del(ctx, hashKey)
 	}
-	if _, err := c.redisClient.Del(ctx, hashKeyInProgressEmployeesMutex).Result(); err != nil {
-		return err
-	}
-	if _, err := c.redisClient.Del(ctx, hashKeyNotFound).Result(); err != nil {
-		return err
-	}
-	if _, err := c.redisClient.Del(ctx, hashKeyNotFoundMutex).Result(); err != nil {
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
 		return err
 	}
 	return nil
 }
 
 func (c *redisCache) EmployeeRead(ctx context.Context, empNo int64) (*data.Employee, error) {
-	key := fmt.Sprint(empNo)
+	if !c.opened {
+		return nil, ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.employee_read")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	value, err := c.redisClient.HGet(ctx, hashKeyEmployees, key).Result()
-	if err != nil {
-		switch {
-		default:
-			return nil, err
-		case errors.Is(err, redis.Nil):
-			if !c.config.inProgressEnabled {
+	field := fmt.Sprint(empNo)
+	if c.config.notFoundEnabled {
+		if c.config.bloomFilterEnabled {
+			employeeFound, err := c.BFExists(ctx, c.config.bloomFilterKey, field).Result()
+			if err != nil {
+				span.RecordError(err)
+				return nil, err
+			}
+			if !employeeFound {
 				return nil, ErrEmployeeNotCached
 			}
-			c.Lock(hashKeyInProgressEmployeesMutex)
-			defer c.Unlock(hashKeyInProgressEmployeesMutex)
-			tNow := time.Now().UnixNano()
-			result, err := c.redisClient.HSetNX(ctx, hashKeyInProgressEmployees, key,
-				fmt.Sprint(tNow)).Result()
-			if err != nil {
-				return nil, fmt.Errorf("erorr while setting employee (%s) read in progress: %w", key, err)
-			}
-			if !result {
-				return nil, ErrEmployeeReadAlreadySet
-			}
-			return nil, ErrEmployeeReadSet
 		}
+		employeeFound, err := c.HExists(ctx, c.config.hashKeyEmployeesNotFound, field).Result()
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+		if !employeeFound {
+			return nil, ErrEmployeeNotCached
+		}
+	}
+	var cmd *redis.StringCmd
+	pipe := c.TxPipeline()
+	if c.config.idleReadExpireEnabled {
+		cmd = pipe.HGet(ctx, c.config.hashKeyEmployees, field)
+		_ = pipe.HExpire(ctx, c.config.hashKeyEmployees, c.config.timeToLive, field)
+	} else {
+		cmd = pipe.HGet(ctx, c.config.hashKeyEmployees, field)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		if errors.Is(err, redis.Nil) {
+			c.Int64CounterHelper.Add(ctx, CounterNameEmployeeMiss, 1)
+			err = ErrEmployeeNotCached
+			if !c.config.readSetDisabled {
+				err = c.setEmployeeReadSet(ctx, field)
+			}
+		}
+		span.RecordError(err)
+		return nil, err
+	}
+	value, err := cmd.Result()
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
 	}
 	employee := &data.Employee{}
 	if err := employee.UnmarshalBinary([]byte(value)); err != nil {
 		return nil, err
 	}
+	c.Int64CounterHelper.Add(ctx, CounterNameEmployeeHit, 1)
 	return employee, nil
 }
 
 func (c *redisCache) EmployeesRead(ctx context.Context, search data.EmployeeSearch) ([]*data.Employee, error) {
+	if !c.opened {
+		return nil, ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.employees_read")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	searchKey, err := search.ToKey()
-	if err != nil {
+	if err := validateEmployeeSearch(search); err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
-	value, err := c.redisClient.HGet(ctx, hashKeyEmployeesSearch, searchKey).Result()
-	if err != nil {
+	fields := make([]string, 0, len(search.EmpNos))
+	for _, empNo := range search.EmpNos {
+		fields = append(fields, fmt.Sprint(empNo))
+	}
+	var cmd *redis.SliceCmd
+	pipe := c.TxPipeline()
+	if !c.config.idleReadExpireEnabled {
+		cmd = pipe.HMGet(ctx, c.config.hashKeyEmployees, fields...)
+		_ = pipe.HExpire(ctx, c.config.hashKeyEmployees, c.config.timeToLive, fields...)
+	} else {
+		cmd = pipe.HMGet(ctx, c.config.hashKeyEmployees, fields...)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
-	if searchKey == "" || value == "" {
-		if !c.config.inProgressEnabled {
-			return nil, ErrEmployeeSearchNotCached
-		}
-		c.Lock(hashKeyInProgressEmployeesMutex)
-		defer c.Unlock(hashKeyInProgressEmployeesMutex)
-		tNow := time.Now().UnixNano()
-		result, err := c.redisClient.HSetNX(ctx, hashKeyInProgressEmployees, searchKey,
-			fmt.Sprint(tNow)).Result()
-		if err != nil {
-			return nil, fmt.Errorf("erorr while setting employee search in progress: %w", err)
-		}
-		if !result {
-			return nil, ErrEmployeesSearchAlreadySet
-		}
-		return nil, ErrEmployeesSearchSet
+	values, err := cmd.Result()
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
 	}
-	empNos := strings.Split(value, ",")
-	employees := make([]*data.Employee, 0, len(empNos))
-	for _, empNo := range empNos {
-		value, err := c.redisClient.HGet(ctx, hashKeyEmployees, fmt.Sprint(empNo)).Result()
-		if err != nil {
-			return nil, err
+	if len(values) != len(fields) {
+		c.Int64CounterHelper.Add(ctx, CounterNameEmployeesMiss, 1)
+		err = ErrEmployeeNotCached
+		if !c.config.readSetDisabled {
+			err = c.setEmployeeReadSet(ctx, fields...)
+		}
+		span.RecordError(err)
+		return nil, err
+	}
+	employees := make([]*data.Employee, 0, len(values))
+	for _, value := range values {
+		s, ok := value.(string)
+		if !ok {
+			continue
 		}
 		employee := &data.Employee{}
-		if err := employee.UnmarshalBinary([]byte(value)); err != nil {
+		if err := employee.UnmarshalBinary([]byte(s)); err != nil {
 			return nil, err
 		}
 		employees = append(employees, employee)
 	}
+	c.Int64CounterHelper.Add(ctx, CounterNameEmployeesHit, 1)
 	return employees, nil
 }
 
-func (c *redisCache) EmployeesWrite(ctx context.Context, search data.EmployeeSearch, employees ...*data.Employee) error {
+func (c *redisCache) EmployeesSet(ctx context.Context, s data.EmployeeSearch, employees ...*data.Employee) error {
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.employees_set")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	searchKey, err := search.ToKey()
-	if err != nil {
-		return ErrSearchKey(err)
-	}
-	empNos := make([]string, 0, len(employees))
+	fields := make([]string, 0, len(employees))
+	employeesByEmpNo := make(map[string]string, len(employees))
+	empNosFound := make(map[int64]struct{})
 	for _, employee := range employees {
-		bytes, err := employee.MarshalBinary()
+		e := employee.Clone()
+		e.Cached = new(true)
+		e.CacheSource = new(c.cacheSource)
+		bytes, err := json.Marshal(e)
 		if err != nil {
+			span.RecordError(err)
 			return err
 		}
-		if _, err := c.redisClient.HSet(ctx, hashKeyEmployees,
-			fmt.Sprint(employee.EmpNo), string(bytes)).Result(); err != nil {
-			return err
-		}
-		empNos = append(empNos, fmt.Sprint(employee.EmpNo))
+		field := fmt.Sprint(employee.EmpNo)
+		fields = append(fields, field)
+		employeesByEmpNo[field] = string(bytes)
+		empNosFound[e.EmpNo] = struct{}{}
 	}
-	if _, err := c.redisClient.HSet(ctx, hashKeyEmployeesSearch, searchKey,
-		strings.Join(empNos, ",")).Result(); err != nil {
+	pipe := c.TxPipeline()
+	_ = pipe.HSet(ctx, c.config.hashKeyEmployees, employeesByEmpNo)
+	_ = pipe.HExpire(ctx, c.config.hashKeyEmployees, c.config.timeToLive, fields...)
+	if !c.config.readSetDisabled {
+		_ = pipe.HDel(ctx, c.config.hashKeyEmployeesReadSet, fields...)
+	}
+	if c.config.notFoundEnabled {
+		_ = pipe.HDel(ctx, c.config.hashKeyEmployeesNotFound, fields...)
+		if err := validateEmployeeSearch(s); err == nil {
+			empNosNotFound := make(map[int64]string)
+			fields := make([]string, 0)
+			for _, empNo := range s.EmpNos {
+				if _, ok := empNosFound[empNo]; ok {
+					continue
+				}
+				empNosNotFound[empNo] = ""
+				fields = append(fields, fmt.Sprint(empNo))
+			}
+			_ = pipe.HSet(ctx, c.config.hashKeyEmployeesNotFound, empNosNotFound)
+			_ = pipe.HExpire(ctx, c.config.hashKeyEmployeesNotFound, c.config.notFoundTimeToLive, fields...)
+		}
+		if c.config.bloomFilterEnabled {
+			for _, field := range fields {
+				_ = pipe.BFAdd(ctx, c.config.bloomFilterKey, field)
+			}
+		}
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
 		return err
-	}
-	if c.config.inProgressEnabled {
-		c.Lock(hashKeyInProgressEmployeesMutex)
-		defer c.Unlock(hashKeyInProgressEmployeesMutex)
-
-		fieldsToDelete := append(empNos, searchKey)
-		_, _ = c.redisClient.HDel(ctx, hashKeyInProgressEmployees, fieldsToDelete...).Result()
 	}
 	return nil
 }
 
-func (c *redisCache) EmployeesDelete(ctx context.Context, e ...int64) error {
-	var empNos []string
-
-	if len(e) <= 0 {
-		return nil
+func (c *redisCache) EmployeesDelete(ctx context.Context, empNos ...int64) error {
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	for _, empNo := range e {
-		empNos = append(empNos, fmt.Sprint(empNo))
+	ctx, span := c.Start(ctx, "cache.employees_delete")
+	defer span.End()
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
+	defer cancel()
+	fields := make([]string, 0, len(empNos))
+	for _, empNo := range empNos {
+		fields = append(fields, fmt.Sprint(empNo))
 	}
-	if _, err := c.redisClient.HDel(ctx, hashKeyEmployees,
-		empNos...).Result(); err != nil {
+	pipe := c.TxPipeline()
+	_ = pipe.HDel(ctx, c.config.hashKeyEmployees, fields...)
+	if !c.config.readSetDisabled {
+		_ = pipe.HDel(ctx, c.config.hashKeyEmployeesReadSet, fields...)
+	}
+	if c.config.notFoundEnabled {
+		_ = pipe.HDel(ctx, c.config.hashKeyEmployeesNotFound, fields...)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
 		return err
-	}
-	if c.config.inProgressEnabled {
-		c.Lock(hashKeyInProgressEmployeesMutex)
-		defer c.Unlock(hashKeyInProgressEmployeesMutex)
-
-		_, _ = c.redisClient.HDel(ctx, hashKeyEmployees,
-			empNos...).Result()
 	}
 	return nil
 }
 
-func (c *redisCache) EmployeesNotFoundWrite(ctx context.Context, search data.EmployeeSearch, empNos ...int64) error {
+func (c *redisCache) EmployeesSetNotFound(ctx context.Context, e ...int64) error {
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.employees_set_not_found")
+	defer span.End()
 	if !c.config.notFoundEnabled {
 		return nil
 	}
-	searchKey, err := search.ToKey()
-	if err != nil {
-		return ErrSearchKey(err)
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
+	defer cancel()
+	fields := make([]string, 0, len(e))
+	empNos := make(map[string]string, len(e))
+	for _, empNo := range e {
+		field := fmt.Sprint(empNo)
+		fields = append(fields, field)
+		empNos[field] = ""
 	}
-	c.Lock(hashKeyNotFoundMutex)
-	defer c.Unlock(hashKeyNotFoundMutex)
-	tNow := time.Now().UnixNano()
-	if _, err := c.redisClient.HSetNX(ctx, hashKeyNotFound, searchKey,
-		fmt.Sprint(tNow)).Result(); err != nil {
-		return fmt.Errorf("erorr while setting employee search not found: %w", err)
+	pipe := c.TxPipeline()
+	_ = pipe.HSet(ctx, c.config.hashKeyEmployeesNotFound, empNos)
+	_ = pipe.HExpire(ctx, c.config.hashKeyEmployeesNotFound, c.config.notFoundTimeToLive, fields...)
+	_ = pipe.HDel(ctx, c.config.hashKeyEmployees, fields...)
+	if !c.config.readSetDisabled {
+		_ = pipe.HDel(ctx, c.config.hashKeyEmployeesReadSet, fields...)
 	}
-	for _, empNo := range empNos {
-		if _, err := c.redisClient.HSetNX(ctx, hashKeyNotFound, fmt.Sprint(empNo),
-			fmt.Sprint(tNow)).Result(); err != nil {
-			return fmt.Errorf("erorr while setting employee not found: %w", err)
-		}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
+		return err
 	}
 	return nil
 }
 
 func (c *redisCache) SleepRead(ctx context.Context, sleepId string) (*data.Sleep, error) {
+	if !c.opened {
+		return nil, ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.sleep_read")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	value, err := c.redisClient.HGet(ctx, hashKeySleep, sleepId).Result()
+	var cmd *redis.StringCmd
+	pipe := c.TxPipeline()
+	if !c.config.idleReadExpireEnabled {
+		cmd = pipe.HGet(ctx, c.config.hashKeySleeps, sleepId)
+		_ = pipe.HExpire(ctx, c.config.hashKeySleeps, c.config.timeToLive, sleepId)
+	} else {
+		cmd = pipe.HGet(ctx, c.config.hashKeySleeps, sleepId)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+	value, err := cmd.Result()
 	if err != nil {
-		switch {
-		default:
-			return nil, err
-		case errors.Is(err, redis.Nil):
-			if !c.config.inProgressEnabled {
-				return nil, ErrSleepNotCached
+		if errors.Is(err, redis.Nil) {
+			c.Int64CounterHelper.Add(ctx, CounterNameSleepMiss, 1)
+			err = ErrSleepNotCached
+			if !c.config.readSetDisabled {
+				err = c.setSleepReadSet(ctx, sleepId)
 			}
-			c.Lock(hashKeyInProgressSleepsMutex)
-			defer c.Unlock(hashKeyInProgressSleepsMutex)
-			tNow := time.Now().UnixNano()
-			result, err := c.redisClient.HSetNX(ctx, hashKeyInProgressSleeps, sleepId,
-				fmt.Sprint(tNow)).Result()
-			if err != nil {
-				return nil, fmt.Errorf("erorr while setting sleep (%s) read in progress: %w", sleepId, err)
-			}
-			if !result {
-				return nil, ErrSleepReadAlreadySet
-			}
-			return nil, ErrSleepReadSet
 		}
+		span.RecordError(err)
+		return nil, err
 	}
 	sleep := &data.Sleep{}
 	if err := sleep.UnmarshalBinary([]byte(value)); err != nil {
 		return nil, err
 	}
+	c.Int64CounterHelper.Add(ctx, CounterNameSleepHit, 1)
 	return sleep, nil
 }
 
-func (c *redisCache) SleepWrite(ctx context.Context, sleep *data.Sleep) error {
+func (c *redisCache) SleepSet(ctx context.Context, sleep *data.Sleep) error {
+	if !c.opened {
+		return ErrCacheNotOpened
+	}
+	ctx, span := c.Start(ctx, "cache.sleeps_set")
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
 	defer cancel()
-	bytes, err := sleep.MarshalBinary()
+	t := time.Now().Add(c.config.timeToLive).UnixNano()
+	s := sleep.Clone()
+	s.Cached = new(true)
+	s.CacheSource = new(c.cacheSource)
+	s.CacheExpiresAt = &t
+	bytes, err := json.Marshal(s)
 	if err != nil {
+		span.RecordError(err)
 		return err
 	}
-	if _, err := c.redisClient.HSet(ctx, hashKeySleep,
-		sleep.Id, string(bytes)).Result(); err != nil {
-		return err
+	pipe := c.TxPipeline()
+	_ = pipe.HSet(ctx, c.config.hashKeySleeps, sleep.Id, string(bytes))
+	_ = pipe.HExpire(ctx, c.config.hashKeySleeps, c.config.timeToLive, sleep.Id)
+	if !c.config.readSetDisabled {
+		_ = pipe.HDel(ctx, c.config.hashKeySleepsReadSet, sleep.Id)
 	}
-	if c.config.inProgressEnabled {
-		c.Lock(hashKeyInProgressSleepsMutex)
-		defer c.Unlock(hashKeyInProgressSleepsMutex)
-		_, _ = c.redisClient.HDel(ctx, hashKeyInProgressSleeps, sleep.Id).Result()
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
+		return err
 	}
 	return nil
 }
 
 func (c *redisCache) SleepsDelete(ctx context.Context, sleepIds ...string) error {
-	if len(sleepIds) <= 0 {
-		return nil
+	if !c.opened {
+		return ErrCacheNotOpened
 	}
-	if _, err := c.redisClient.HDel(ctx, hashKeyEmployees,
-		sleepIds...).Result(); err != nil {
+	ctx, span := c.Start(ctx, "cache.sleeps_delete")
+	defer span.End()
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout)
+	defer cancel()
+	pipe := c.TxPipeline()
+	_ = pipe.HDel(ctx, c.config.hashKeySleeps, sleepIds...)
+	if !c.config.readSetDisabled {
+		_ = pipe.HDel(ctx, c.config.hashKeySleepsReadSet, sleepIds...)
+	}
+	if err := pipeExec(ctx, pipe); err != nil {
+		span.RecordError(err)
 		return err
-	}
-	if c.config.inProgressEnabled {
-		c.Lock(hashKeyInProgressEmployeesMutex)
-		defer c.Unlock(hashKeyInProgressEmployeesMutex)
-		_, _ = c.redisClient.HDel(ctx, hashKeyEmployees,
-			sleepIds...).Result()
 	}
 	return nil
 }

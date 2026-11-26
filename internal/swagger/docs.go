@@ -2,24 +2,16 @@
 //
 // An API to allow you to interact with a go-blog-cache.
 //
-//   Schemes: http, https
-//   Version: 1.0
-//   Host: localhost:8080
-//   BasePath:/
+//	Schemes: http, https
+//	Version: 1.0
+//	Host: localhost:8080
+//	BasePath:/
 //
-//   Consumes:
-//   - application/json
+//	Consumes:
+//	- application/json
 //
-//   Produces:
-//   - application/json
-//
-//   Security:
-//   - basic
-//
-//  SecurityDefinitions:
-//  basic:
-//    type: basic
+//	Produces:
+//	- application/json
 //
 // swagger:meta
 package swagger
-

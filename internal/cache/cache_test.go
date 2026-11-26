@@ -1,18 +1,15 @@
 package cache_test
 
 import (
-	"context"
 	"os"
 	"strings"
 	"testing"
 
-	"github.com/antonio-alexander/go-blog-cache/internal"
-	"github.com/antonio-alexander/go-blog-cache/internal/cache"
-	"github.com/antonio-alexander/go-blog-cache/internal/data"
-	"github.com/antonio-alexander/go-blog-cache/internal/utilities"
+	internal "github.com/antonio-alexander/go-blog-cache/internal"
+	cache "github.com/antonio-alexander/go-blog-cache/internal/cache"
+	data "github.com/antonio-alexander/go-blog-cache/internal/data"
 
-	"github.com/antonio-alexander/go-stash/memory"
-	"github.com/antonio-alexander/go-stash/redis"
+	pkglogger "github.com/antonio-alexander/go-blog-cache/internal/pkg/logger"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -21,14 +18,6 @@ var envs = map[string]string{
 	"REDIS_ADDRESS": "localhost",
 	"REDIS_PORT":    "6379",
 	"REDIS_TIMEOUT": "10",
-	//stash_memory
-	"STASH_EVICTION_POLICY": "least_recently_used",
-	"STASH_TIME_TO_LIVE":    "0",
-	"STASH_MAX_SIZE":        "5242880", //5MB
-	"STASH_DEBUG_ENABLED":   "false",
-	"STASH_DEBUG_PREFIX":    "stash ",
-	//stash_redis
-	"STASH_EVICTION_RATE": "1", //1s
 }
 
 func init() {
@@ -56,19 +45,12 @@ func newCacheTest(cacheType string) *cacheTest {
 		cache.Cache
 	}
 
-	logger := utilities.NewLogger()
-	cacheCounter := utilities.NewCounter()
+	logger := pkglogger.NewSlog()
 	switch cacheType {
 	case "memory":
-		employeeCache = cache.NewMemory()
+		employeeCache = cache.NewMemory(logger)
 	case "redis":
-		employeeCache = cache.NewRedis()
-	case "stash-memory":
-		employeeCache = cache.NewStash(logger, cacheCounter,
-			memory.New())
-	case "stash-redis":
-		employeeCache = cache.NewStash(logger, cacheCounter,
-			redis.New())
+		employeeCache = cache.NewRedis(logger)
 	}
 	return &cacheTest{
 		Cache: employeeCache,
@@ -109,14 +91,14 @@ func (c *cacheTest) TestCache(t *testing.T) {
 	}
 
 	//create context
-	ctx := context.TODO()
+	ctx := t.Context()
 
 	//clear cache
 	err := c.cache.Clear(ctx)
 	assert.Nil(t, err)
 
 	// write employees
-	err = c.EmployeesWrite(ctx, search, employees...)
+	err = c.EmployeesSet(ctx, data.EmployeeSearch{}, employees...)
 	assert.Nil(t, err)
 
 	// read employee[0]
@@ -137,7 +119,7 @@ func (c *cacheTest) TestCache(t *testing.T) {
 	assert.NotNil(t, err)
 
 	// write search
-	err = c.EmployeesWrite(ctx, search, employees...)
+	err = c.EmployeesSet(ctx, data.EmployeeSearch{}, employees...)
 	assert.Nil(t, err)
 
 	// read employees
@@ -161,7 +143,7 @@ func (c *cacheTest) TestCache(t *testing.T) {
 func testCache(t *testing.T, cacheType string) {
 	c := newCacheTest(cacheType)
 
-	ctx := context.TODO()
+	ctx := t.Context()
 	err := c.cache.Configure(envs)
 	if !assert.Nil(t, err) {
 		assert.FailNow(t, "unable to configure cache")
@@ -184,8 +166,4 @@ func TestCacheMemory(t *testing.T) {
 
 func TestCacheRedis(t *testing.T) {
 	testCache(t, "redis")
-}
-
-func TestCacheStash(t *testing.T) {
-	testCache(t, "stash")
 }

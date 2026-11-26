@@ -34,17 +34,16 @@ var (
 		"REDIS_PASSWORD":               "",
 		"REDIS_DATABASE":               "",
 		"REDIS_TIMEOUT":                "10",
-		"CACHE_PRUNE_INTERVAL":         "30",
-		"CACHE_SET_READ_TTL":           "10",
-		"CACHE_ENABLE_IN_PROGRESS":     "true",
+		"CACHE_EVICTION_INTERVAL":      "30",
+		"CACHE_READ_SET_TIME_TO_LIVE":  "10",
+		"CACHE_READ_SET_DISABLED":      "true",
 		"CACHE_REDIS_MUTEX_EXPIRATION": "10",
 		"REDIS_MUTEX_RETRY_INTERVAL":   "1",
 		//logic
-		"LOGIC_CACHE_ENABLED":     "true",
-		"MUTATE_DISABLED":         "false",
-		"CACHE_RETRY_INTERVAL":    "1",
-		"CACHE_MAX_RETRIES":       "2",
-		"CACHE_RETRY_EXP_BACKOFF": "true",
+		"LOGIC_CACHE_ENABLED":        "true",
+		"LOGIC_CACHE_RETRY_INTERVAL": "1",
+		"CACHE_MAX_RETRIES":          "2",
+		"CACHE_RETRY_EXP_BACKOFF":    "true",
 	}
 )
 
@@ -139,7 +138,7 @@ func (l *logicTest) Close(ctx context.Context) error {
 func (l *logicTest) TestLogic(cacheEnabled bool) func(t *testing.T) {
 	return func(t *testing.T) {
 		// generate context
-		ctx := context.TODO()
+		ctx := t.Context()
 
 		// create employee
 		birthDate, hireDate := time.Now().Unix(), time.Now().Unix()
@@ -240,7 +239,7 @@ func (l *logicTest) TestLogicConcurrent(cacheEnabled bool) func(t *testing.T) {
 		var wg sync.WaitGroup
 
 		// generate dynamic constants
-		ctx := context.TODO()
+		ctx := t.Context()
 
 		// create employee
 		birthDate := time.Now().Unix()
@@ -335,7 +334,7 @@ func (l *logicTest) TestLogicConcurrent(cacheEnabled bool) func(t *testing.T) {
 func testLogic(t *testing.T, cacheType string) {
 	c := newLogicTest(cacheType)
 
-	ctx := context.TODO()
+	ctx := t.Context()
 	cacheEnabled, _ := strconv.ParseBool(envs["LOGIC_CACHE_ENABLED"])
 	err := c.Configure(envs)
 	if !assert.Nil(t, err) {
